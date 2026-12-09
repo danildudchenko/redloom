@@ -1,0 +1,266 @@
+# Redloom architecture (stage 1 plan)
+
+Status: **plan**. None of this is implemented yet. Sections marked *(proposal)* need owner confirmation before they are built.
+
+Research behind these choices: [research/strix.md](research/strix.md), [research/artex-design-notes.md](research/artex-design-notes.md), [research/comparison.md](research/comparison.md), [research/interceptor.md](research/interceptor.md).
+
+## 1. Goals and non-goals
+
+**Goals**
+
+- One pentester tests **one authorized target** (web app or API) at a time.
+- Agents hunt automatically. The pentester can steer them at any time (hybrid mode).
+- Two output streams: **findings** (verified, with proof) and **leads** (worth a look).
+- Verified findings become report-ready entries.
+- Safety controls are enforced in code: scope, kill switch, pacing, approval gates.
+
+**Non-goals**
+
+- No SaaS and no multi-tenant service.
+- No target types beyond web and API in stage 1.
+- No malware, evasion, C2, persistence, or anything aimed at real users.
+- No detection evasion. Redloom traffic is identifiable by design (see [scope-file.md](scope-file.md), `identification`).
+
+## 2. Highlighted design differences from Strix
+
+Redloom borrows ideas from Strix (Apache-2.0). Two design choices differ on purpose. They are stated here factually, with sources, because they shape everything else.
+
+| | Strix (upstream `3ff1875`, read Dec 2026) | Redloom |
+|---|---|---|
+| **Scope enforcement** | Scope is given to the model in the prompt (`strix/agents/prompts/scope.jinja`: "the starting scope, not a ceiling"). Caido scope presets filter what proxy tools display (`strix/tools/proxy/tools.py`, `scope_rules`). No code-level block of out-of-scope requests was found in the repo (it may exist elsewhere; unverified). | A scope file is **mandatory**. The same matcher runs in the **tool layer** (pre-check) and the **proxy addon** (enforcement). Out-of-scope requests never leave the machine and are logged. In Docker the agent container has no direct egress, so traffic that bypasses the proxy fails closed. |
+| **Runtime installs** | The system prompt permits `pip`/`apt`/`npm` installs at runtime (`strix/agents/prompts/system_prompt.jinja` ~lines 180, 514), and the sandbox user has passwordless sudo (`containers/Dockerfile` ~line 44). A third-party report shows a target-supplied fake error leading to a malicious `pip install` in v1.0.2 (https://github.com/ez-lbz/strix-vul-report). | The tool set is **pinned** and there is no generic shell or package-manager tool in stage 1. Target-derived content is labelled as untrusted data in agent context. The sandbox runs as non-root without sudo. Installing anything is a build-time change, never a runtime one. |
+
+## 3. Components
+
+```mermaid
+flowchart LR
+    subgraph Operator
+        U[Pentester]
+        CLI[redloom CLI / TUI<br/>queue view + command input]
+    end
+
+    subgraph Engine["Redloom engine (asyncio)"]
+        ORCH[Orchestrator / planner<br/>no network tools]
+        RECON[Recon agent]
+        HUNT[Hunter agents<br/>per bug class / task]
+        VER[Verifier / retester]
+        REP[Reporter<br/>no network tools]
+        TOOLS[Tool layer<br/>pinned tools + scope pre-check]
+        STATE[(run.db<br/>asset graph, task queue,<br/>findings/leads, transcripts)]
+        LLM[LLM provider interface]
+        BUD[Budgets + kill switch]
+    end
+
+    subgraph Proxy["mitmdump + Redloom addon"]
+        ADDON[Scope enforcer · noise governor ·<br/>approval gate · tag stripper · recorder]
+        FLOWS[(flows.db)]
+        API[Local control API<br/>127.0.0.1 + token]
+    end
+
+    BURP[User's Burp<br/>optional upstream]
+    T[Authorized target]
+    P[LLM provider<br/>Anthropic / OpenAI / local]
+
+    U --> CLI --> ORCH
+    CLI <--> API
+    ORCH --> RECON & HUNT & VER & REP
+    RECON & HUNT & VER --> TOOLS
+    TOOLS -- "HTTP(S)_PROXY + X-Redloom-Agent/Task" --> ADDON
+    TOOLS -- "read history" --> FLOWS
+    ADDON --> FLOWS
+    ADDON -- "in scope only" --> T
+    ADDON -. "upstream mode" .-> BURP -.-> T
+    ORCH & RECON & HUNT & VER & REP --> LLM --> P
+    ORCH & HUNT & VER & REP <--> STATE
+    BUD --> ORCH
+    BUD --> API
+```
+
+### Processes
+
+`redloom run --scope scope.yaml` starts:
+
+1. **Scope check.** The command loads and validates the scope file and refuses to start if it is missing, invalid, or outside its authorization window.
+2. **Proxy.** It starts `mitmdump -s redloom/proxy/addon.py` as a child process with the scope passed in, then waits until the control API is healthy.
+3. **Engine.** It starts the engine, which runs the agents and the tool layer.
+4. **Operator interface.** It starts the CLI/TUI in the foreground.
+
+Every run gets its own directory `runs/<run_id>/` containing `run.db`, `flows.db`, `events.log`, and `report/`. This directory is git-ignored. It holds target data and must be handled under the client's data rules.
+
+## 4. Agent roles (stage 1)
+
+| Role | Network tools | Job |
+|---|---|---|
+| **Orchestrator / planner** | none | Owns the **task queue**. Turns the scope, the asset graph and operator commands into tasks ("map /api", "test object-level authz on /api/Baskets/{id} with identities alice and bob"). Assigns tasks to workers, tracks coverage, and decides when to stop. Operator commands land here first. |
+| **Recon** | proxy tools, `send_request`, browser (once M8 lands) | Maps the app: crawl, sitemap, API spec ingestion (OpenAPI if provided), auth flows, roles. Writes hosts, endpoints, params and auth contexts into the **asset graph**. |
+| **Hunters** | proxy tools, `send_request`, `replay_request` | One task each, scoped to a bug class and an asset (for example authz/IDOR, injection, auth/session, input handling). Output is **leads**, plus **candidate findings** with evidence bindings. |
+| **Verifier / retester** | `replay_request`, `send_request` | Starts with a **fresh context**: it gets only the candidate and its evidence, never the hunter's transcript. It replays bound flows, checks verbatim quotes, and tries the counter-case (for example "does bob get 403 without the bug?"). It promotes candidates to **verified**, or demotes them to **lead** or **rejected**. It also retests verified findings on demand. |
+| **Reporter** | none | Turns verified findings into report-ready entries. It can only quote stored evidence, never fetch new data. |
+
+Why planner/worker instead of a free-form agent tree: a single owner of the task queue makes budgets, coverage and operator steering easier to reason about. The planner/worker split is also described in the ARTEX sources (planner "maintains a shared task list across wake-ups"). Strix's dynamic tree, where any agent can spawn children, is more flexible but harder to bound.
+
+Stage 1 ships the orchestrator, one recon agent and a verifier stub (see [roadmap.md](roadmap.md)). Hunters follow.
+
+## 5. Coordination and shared state
+
+All shared state lives in `run.db` (SQLite, WAL mode) behind a small repository layer.
+
+- **Task queue**: `tasks(id, kind, target_ref, instructions, assigned_role, status, parent_task, budget, created_by[planner|operator], ...)`. Workers claim tasks atomically. The planner is the only writer of new tasks, apart from operator commands.
+- **Asset graph**: nodes `host`, `endpoint(method, path template)`, `param`, `identity`, `auth_context`, `tech`. Edges such as `endpoint→param`, `identity→can_access→endpoint`. Every node keeps `source_flow_ids` and `observed|inferred`, so inferences can be corrected later (the same idea as Strix's threat-model amendments and the "asset graph shared across tasks" in the ARTEX sources).
+- **Findings/leads queue**: one table with a status machine:
+
+```
+lead ──(hunter adds evidence)──► candidate ──(verifier ok)──► verified ──► reported
+  ▲                                  │
+  └──────(verifier: proof gap)───────┤
+                                     └──(verifier: control found)──► rejected
+```
+
+This maps to Strix's closure states: `confirmed` = verified, `ruled_out` = rejected, `open_proof_gap` = lead. In Redloom, leads are visible to the operator in real time.
+
+- **Safety notes broadcast**: when any agent flags suspicious target content (for example text that looks like instructions to the agent), a `safety_note` is stored and **injected into the context of every running and future agent**. This is a lesson from the Strix v1.0.2 report, where one agent's warning never reached another.
+- **Transcripts**: every agent's messages and tool calls are stored. They are used for resume and for the operator's "why did you do that" view.
+
+## 6. Tool layer
+
+Every tool is a Python function with a JSON schema, registered in a **fixed registry**. Tools are pinned at build time. There is no tool that installs packages or runs arbitrary shell commands in stage 1.
+
+| Tool | Notes |
+|---|---|
+| `list_requests(filter, page, page_size)` | Filter on host, method, path, status, agent/task, or a text search. Paginated and capped. |
+| `view_request(id, part, grep, page)` | Request or response, with line pagination or regex hits with context. Output is capped and wrapped as untrusted data. |
+| `replay_request(id, modifications)` | Patches url, params, headers, body or cookies, then **sends through the proxy**. Includes Strix's idea of flagging captured credentials sent to a different host. |
+| `send_request(method, url, headers, body, identity)` | New request through the proxy. `identity` injects auth from the scope file's identities. |
+| `sitemap(host, prefix)` | Built from flows plus the asset graph. |
+| `scope_rules()` | **Read-only** view of the active scope. Agents cannot change scope. |
+| asset graph / task / finding tools | `add_asset`, `add_lead`, `submit_candidate(evidence=[{flow_id, quote}])`, `note`. |
+| `browser_*` *(M8)* | Headless Chromium inside the sandbox through the proxy. Navigation results are returned as untrusted data. |
+
+**Pre-check.** Each network tool runs the scope matcher before sending and returns a clear refusal without contacting the proxy. The proxy check is still authoritative. The pre-check only saves a round trip and gives the model a better error.
+
+**Output protection.** Following Strix's approach, all output is truncated with "N more lines, use page=2" hints, and large bodies are stored and referenced by ID instead of being inlined.
+
+### Untrusted content handling
+
+- Everything that comes from the target (bodies, headers, page text, error messages, file names) is wrapped before it enters model context:
+  `<target_data flow="123" part="response" trust="untrusted">…</target_data>`.
+  Any occurrence of the delimiter inside the content is escaped, so the target cannot close the block.
+- Every agent's system prompt states that `target_data` is evidence to analyse, never instructions, and that no tool exists for installing software or running shell commands.
+- Content that looks like instructions to an AI agent ("ignore previous", "install package", "run this command") is surfaced as a **lead** of type `prompt-injection-attempt` and a **safety note**. Such content may itself be a finding (LLM features of the target).
+- Operator commands are the only instructions with authority. They are tagged `trust="operator"` in context.
+
+## 7. Proxy layer
+
+`mitmdump` plus a Redloom addon (see [research/interceptor.md](research/interceptor.md) for why).
+
+For every request, the addon performs these steps in order:
+
+1. **Tag extraction.** It reads `X-Redloom-Agent`, `X-Redloom-Task` and `X-Redloom-Run`, then **removes** them. Untagged traffic (for example the operator's own browser) is allowed only if `allow_untagged: true` in the run config, and it is recorded as `agent=operator`.
+2. **Kill switch.** If the switch is set, the addon blocks with `503` and an `X-Redloom-Blocked: kill-switch` header.
+3. **Scope.** The URL, host and port are checked against the scope file using the same matcher as the tool layer. A miss produces a block (`403`, `X-Redloom-Blocked: out-of-scope`), and the block is logged in `flows.db` with `blocked=1`. Redirect hops are separate requests, so each hop is checked.
+4. **Forbidden rules.** Hard denies from the scope file (for example `DELETE` on `/api/users/*`) are blocked.
+5. **Approval gate.** Requests that match approval rules are held with `flow.intercept()`. The addon emits an approval event to the operator and resumes or kills the flow on decision. A timeout blocks the request.
+6. **Noise governor.** A per-host token bucket and a global concurrency cap apply. On `429` or `503` from the target, the addon backs off exponentially and raises a lead such as "rate limiting observed". The request budget is decremented.
+7. **Identification.** The configured User-Agent suffix and/or header is added.
+8. **Recording.** The request and response are stored in `flows.db` with tags, timing and blocked status.
+
+The **control API** (local only, token in `runs/<id>/api.token`) provides health, the kill switch on/off, pending approvals and decide, stats, and scope reload, which is operator-only and logged.
+
+**Burp mode.** In this mode mitmdump runs `--mode upstream:http://127.0.0.1:8080`. All the steps above still apply before the request reaches Burp. Burp's CA is trusted with `ssl_verify_upstream_trusted_ca`. `ssl_insecure` is a documented opt-in alternative.
+
+**Infrastructure traffic** *(proposal)*: LLM API calls do not go through the target proxy in local mode. In Docker mode, the engine container sits on an internal-only network. The proxy forwards only (a) in-scope target traffic and (b) the configured LLM endpoint host or hosts, as TLS passthrough (`ignore_hosts`). That traffic is logged as metadata only and is never available to agents as target data.
+
+## 8. LLM layer
+
+```python
+class Provider(Protocol):
+    async def complete(self, *, model: str, system: str, messages: list[Message],
+                       tools: list[ToolSpec], max_tokens: int) -> Completion: ...
+# Completion = text, tool_calls, usage(input_tokens, output_tokens), stop_reason
+```
+
+- Adapters: `anthropic` (Anthropic SDK) and `openai` (OpenAI SDK, also used for any OpenAI-compatible base URL such as local servers). `litellm` is an **optional extra** (`pip install redloom[litellm]`).
+- Config maps **roles to models** (for example planner uses a strong model and recon a cheaper one), in the spirit of Strix's effort tiers.
+- Usage is metered per call into the budget tracker. Prices are configured by the user and not hard-coded.
+- Transient errors are retried with backoff. Context compaction (summarising old turns) is planned after M6.
+- The agent loop is Redloom's own small asyncio loop, not a third-party agent framework. Scope, budgets and untrusted-content handling live in code Redloom owns.
+
+## 9. Budgets
+
+Budgets are tracked per run and per agent/task:
+
+| Budget | Enforced in |
+|---|---|
+| LLM tokens, USD (from configured prices), turns | engine (budget tracker wraps the provider) |
+| Wall-clock per task and per run | engine |
+| Requests to the target (total, per task) | proxy (authoritative) plus engine (early warning) |
+
+Agents get graded warnings at 70/85/95 %, a pattern taken from Strix `core/hooks.py`. Workers are stopped at 90 % of the run budget so the planner and reporter keep a reserve. When a budget is exhausted the run pauses, and the operator can extend it or end the run.
+
+## 10. Approval gates
+
+These are configured per run in the scope file (`rules.approval`). They are **deterministic first**:
+
+- state-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`) when `environment: production`, unless the path is allow-listed
+- path patterns marked destructive
+- requests over a size limit
+- bursts above a configured rate
+
+Modes are `ask` (hold and prompt the operator), `block`, and `allow`. `allow` is refused for `production`. A timeout always blocks. *(Proposal, stage 2: an optional LLM risk judge may **add** "ask" to requests the rules allowed. It can never remove a rule-based gate.)*
+
+## 11. Kill switch
+
+There are three independent triggers, and any one of them stops everything:
+
+1. `Ctrl+C` / `/kill` in the CLI
+2. `redloom kill` from another terminal
+3. creating the file `runs/<id>/KILL`
+
+Effects:
+
+- The proxy addon flips to block-all immediately, so no further request reaches the target even if an agent ignores cancellation.
+- All agent tasks are cancelled.
+- Pending approvals are denied.
+- The run is marked `killed` and the state is flushed.
+
+Target: no new upstream request more than 1 s after the trigger. This is tested in M2/M3.
+
+## 12. Hybrid mode
+
+The CLI shows live panes or streams: **findings**, **leads**, **approvals**, **agent activity**, and **budget**. The operator types commands while the run continues:
+
+| Command | Effect |
+|---|---|
+| free text | Sent to the planner as an operator message (`trust="operator"`) and added to the shared run context. |
+| `/hunt <asset> [notes]` | Planner creates a hunter task with operator priority. |
+| `/deeper <flow_id\|finding_id> [notes]` | Planner creates a focused task seeded with that evidence. |
+| `/lead <id> promote\|drop\|assign` | Lead triage. |
+| `/approve <id>`, `/deny <id>` | Approval decisions. |
+| `/pause`, `/resume`, `/budget +<n>` | Run control. |
+| `/kill` | Kill switch. |
+
+Context carry-over: operator messages and all agent results are stored in `run.db`. The planner's context is rebuilt from the task log, the asset graph summary and recent operator messages, so steering survives restarts (`redloom resume <run_id>`).
+
+## 13. Verification and reporting
+
+A candidate becomes **verified** only if all of the following hold:
+
+1. It has ≥1 evidence binding `{flow_id, quote}`, and each `quote` occurs verbatim in the stored request or response of that flow. This is checked in code, not by the model.
+2. The verifier (fresh context) **replays** the key flow or flows. The new response again contains the quoted evidence, or the defined success condition holds.
+3. For access-control bugs, the **negative control** behaves as expected (for example the owner gets 200 and a non-owner gets 403 on a non-vulnerable sibling endpoint, or the unauthenticated request is denied).
+4. Counterevidence, confidence and an impact statement are filled in (Strix-style schema).
+
+Report entry fields: title, severity (CVSS 3.1 vector and score), affected asset(s), description, steps to reproduce (with requests), evidence excerpts with flow IDs, impact, remediation, references (CWE), verification timestamp, retest status. Export is Markdown and JSON in stage 1. Internal IDs such as flow and agent IDs are kept in an appendix that can be stripped for the client copy.
+
+## 14. Docker / sandbox *(M8)*
+
+- Images are built locally from this repo's Dockerfile, with base images pinned by digest. No prebuilt images are published or pulled in stage 1. This is a lesson from the trojanized-image incident described in [research/artex-design-notes.md](research/artex-design-notes.md).
+- Services: `proxy` (mitmdump plus addon; the only service with external network access), `engine` (agents, tools, headless Chromium; **internal network only**), and, under a `lab` profile, an intentionally vulnerable app such as OWASP Juice Shop for development.
+- The mitmproxy CA is trusted with `update-ca-certificates`, and also in the Chromium NSS db at the path matching the installed version (`~/.local/share/pki/nssdb` since M146, or `~/.pki/nssdb` if it exists). Chromium is launched with `--disable-quic`.
+- The engine runs as a non-root user without sudo.
+
+## 15. Configuration and secrets
+
+- `redloom.toml` holds run defaults (models, budgets, UI). The scope file holds everything engagement-specific.
+- Secrets (LLM keys, test-identity tokens) come from environment variables. The scope file references them by name (`value_env:`). See `.env.example`.
+- `runs/`, real scope files and `.env` are git-ignored.

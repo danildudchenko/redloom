@@ -1,0 +1,79 @@
+# Redloom scope file: example for a LOCAL lab target only.
+# Format reference: docs/scope-file.md
+#
+# Copy this file outside the repo (or to scope.local.yaml, which is git-ignored)
+# and edit it for your engagement. Never commit real client scope files.
+
+version: 1
+
+engagement:
+  name: "Juice Shop local lab"
+  # Free text. Do not put real client names in files you share.
+  client: "internal-lab"
+  environment: lab            # lab | staging | production
+  authorization:
+    # Required. What authorizes this test, in your own words.
+    statement: >
+      Local OWASP Juice Shop container started by the tester on their own
+      machine for tool development. No third-party systems involved.
+    reference: "LAB-0001"     # contract / SOW / ticket reference
+    authorized_by: "self"     # who granted authorization
+    valid_from: 2026-12-01    # Redloom refuses to run outside this window
+    valid_until: 2027-12-31
+
+targets:
+  in_scope:
+    # URL entries: scheme + host + port + path prefix (segment boundary).
+    - url: "http://localhost:3000/"
+    - url: "http://127.0.0.1:3000/"
+    # Host entries (examples, commented out):
+    # - host: "api.example.test"          # exact host, default ports for schemes
+    #   schemes: [https]
+    #   ports: [443]
+    # - host: "*.example.test"            # any subdomain (not the apex)
+    # - cidr: "10.10.0.0/24"              # literal IPs only (no DNS resolution check yet)
+  out_of_scope:
+    # Out-of-scope always wins over in-scope.
+    - url: "http://localhost:3000/socket.io/"
+    # - host: "payments.example.test"
+
+rules:
+  rate_limit:
+    requests_per_second: 5
+    burst: 10
+    max_concurrency: 4
+  request_budget: 20000        # max requests to the target for the whole run
+  approval:
+    mode: ask                  # ask | block | allow  (allow is refused for production)
+    timeout_seconds: 300       # no answer = blocked
+    require_for:
+      methods: [PUT, PATCH, DELETE]
+      paths:
+        - "/api/Users/*"
+      max_body_bytes: 65536
+  forbidden:                   # never sent, regardless of approval
+    - methods: [DELETE]
+      paths: ["/api/Users/*"]
+
+identification:
+  # Make Redloom traffic identifiable to the client's defenders.
+  user_agent_suffix: "redloom (authorized test; ref LAB-0001)"
+  header:
+    name: "X-Pentest-Ref"
+    value: "LAB-0001"
+
+identities:
+  # Test accounts for authenticated and multi-role testing. Secrets come from
+  # environment variables, never from this file.
+  - name: alice
+    role: customer
+    auth:
+      type: header
+      header: Authorization
+      value_env: REDLOOM_ID_ALICE_AUTH     # e.g. "Bearer eyJ..."
+  - name: bob
+    role: customer
+    auth:
+      type: cookie
+      cookie: token
+      value_env: REDLOOM_ID_BOB_TOKEN
