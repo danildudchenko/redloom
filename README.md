@@ -1,1 +1,81 @@
-# redloom
+# Redloom
+
+**Self-hosted, multi-agent assistant for authorized web application and API penetration testing.**
+
+Redloom runs a team of LLM agents against **one authorized target at a time**, for the pentester running it. The agents hunt automatically. You can steer them at any moment, and everything they find streams into a queue: **verified findings** with proof, and **leads** for you to follow up. Verified findings are written up as report-ready entries.
+
+> **Status: pre-alpha.** This repository currently contains research and design documents only. Nothing described below is implemented yet. See [docs/roadmap.md](docs/roadmap.md).
+
+## Authorized use only
+
+Redloom is for security testing **you are explicitly authorized to perform**: a signed engagement, your own systems, or an intentionally vulnerable lab. It will not start without a scope file that records that authorization, and it enforces that scope in code. You are responsible for staying within your authorization and the law. See [SECURITY.md](SECURITY.md#responsible-use).
+
+Redloom is not, and will not become, a tool for malware, evasion, persistence, credential theft from end users, or attacking anyone who has not authorized the test.
+
+## Who it is for
+
+Professional pentesters and AppSec engineers doing web and API assessments, who want agents to grind through coverage while they focus on the interesting parts. It is a personal, self-hosted tool: no SaaS, no cloud backend, no telemetry.
+
+## Planned features (stage 1)
+
+- **Full auto plus hybrid mode.** Agents hunt on their own. You can inject commands at any time ("hunt on /api/orders", "look deeper at this request"), and the context carries over.
+- **Findings and leads queue.** Confirmed findings arrive with bound evidence. Leads are things worth a human look.
+- **Evidence-bound verification.** A finding counts as verified only when a separate verifier replays it, and verbatim quotes from the recorded response support it.
+- **Built-in interception proxy** (mitmproxy). Every agent request is recorded, tagged with the agent and task that sent it, and replayable. Optional chaining into your own Burp.
+- **Scope enforced in code**, plus a kill switch, rate limiting, request budgets and approval gates for risky requests.
+- **Your choice of LLM:** Anthropic, OpenAI, or a local OpenAI-compatible server.
+- **Report-ready output:** Markdown/JSON entries with CVSS, steps, evidence and remediation.
+
+## How Redloom differs from Strix
+
+Redloom learns a lot from [Strix](https://github.com/usestrix/strix) (Apache-2.0), an open-source AI pentest agent. Two design choices are deliberately different. The details and sources are in [docs/research/strix.md](docs/research/strix.md).
+
+| | Strix (upstream, read Dec 2026) | Redloom |
+|---|---|---|
+| **Scope** | Given to the model in the prompt (`strix/agents/prompts/scope.jinja`). Proxy scope presets filter what tools display. We found no code-level block of out-of-scope requests in the repository. | A mandatory scope file, enforced in **code** in both the tool layer and the proxy. Out-of-scope requests are blocked and logged, and never sent. |
+| **Runtime installs** | The system prompt permits `pip`/`apt`/`npm` installs at runtime (`strix/agents/prompts/system_prompt.jinja`). A third-party report demonstrates a target-planted fake error leading to a malicious install in v1.0.2 ([ez-lbz/strix-vul-report](https://github.com/ez-lbz/strix-vul-report)). | A **pinned tool set** with no package installs or generic shell at runtime. Target content is labelled as untrusted data in agent context. The sandbox runs as non-root without sudo. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U[Pentester] <--> CLI[CLI / TUI<br/>queue + commands]
+    CLI --> ORCH[Orchestrator<br/>planner]
+    ORCH --> RECON[Recon]
+    ORCH --> HUNT[Hunters]
+    ORCH --> VER[Verifier /<br/>retester]
+    ORCH --> REP[Reporter]
+    RECON & HUNT & VER --> TOOLS[Pinned tools<br/>+ scope pre-check]
+    TOOLS --> PROXY[mitmproxy + Redloom addon<br/>scope · kill switch · pacing ·<br/>approvals · recording]
+    PROXY -- in scope only --> T[Authorized target]
+    PROXY -. optional .-> BURP[Your Burp]
+    PROXY --> DB[(flows + findings<br/>SQLite)]
+    VER --> DB
+    REP --> R[Report entries]
+```
+
+Details: [docs/architecture.md](docs/architecture.md).
+
+## Quickstart
+
+*Not available yet.* The planned flow is:
+
+```bash
+uv sync
+cp .env.example .env                    # add your LLM key
+cp examples/scope.example.yaml scope.local.yaml   # edit for your target
+redloom run --scope scope.local.yaml
+```
+
+To try it safely, point it at a local [OWASP Juice Shop](https://github.com/juice-shop/juice-shop) container that you run yourself.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Roadmap](docs/roadmap.md)
+- [Scope file format](docs/scope-file.md)
+- Research: [Strix](docs/research/strix.md) · [ARTEX design notes](docs/research/artex-design-notes.md) · [Comparison](docs/research/comparison.md) · [Interceptor choice](docs/research/interceptor.md)
+
+## License
+
+[Apache-2.0](LICENSE). See [NOTICE](NOTICE) for attributions.
