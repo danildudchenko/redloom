@@ -1,0 +1,62 @@
+[project]
+name = "redloom"
+version = "0.0.1"
+description = "Self-hosted multi-agent assistant for authorized web app and API penetration testing"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+authors = [{ name = "Danylo Dudchenko and Redloom contributors" }]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Intended Audience :: Information Technology",
+  "Topic :: Security",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+  "pydantic>=2.7,<3",
+  "pyyaml>=6.0,<7",
+]
+
+[project.scripts]
+redloom = "redloom.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.6",
+]
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/redloom"]
+
+[tool.uv]
+# Supply-chain cooldown: only resolve releases published before this date.
+# Bump deliberately (to ~5 days before "now") when updating the lockfile.
+exclude-newer = "2026-12-04T00:00:00Z"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF"]
+ignore = []
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]  # asserts and synthetic test secrets
+
+[tool.ruff.format]
+# Docs contain illustrative pseudo-code; only format real Python sources.
+exclude = ["*.md"]
