@@ -1,0 +1,22 @@
+Redloom
+Copyright 2026 Danylo Dudchenko and Redloom contributors
+
+This product is licensed under the Apache License, Version 2.0
+(see the LICENSE file).
+
+Third-party code incorporated in this product
+---------------------------------------------
+None at this time.
+
+Any file that later incorporates code from Strix
+(https://github.com/usestrix/strix, Apache License 2.0,
+Copyright 2025 OmniSecure Inc.) will keep its original notice, carry a
+"modified by Redloom" note, and be listed here.
+
+Design references (no code incorporated)
+----------------------------------------
+- Strix, https://github.com/usestrix/strix (Apache License 2.0,
+  Copyright 2025 OmniSecure Inc.). Redloom is not affiliated with or
+  endorsed by the Strix project or OmniSecure Inc.
+- mitmproxy, https://mitmproxy.org (MIT License). Used as a runtime
+  dependency, not vendored.
