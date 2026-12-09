@@ -168,7 +168,7 @@ The **control API** (local only, token in `runs/<id>/api.token`) provides health
 
 **Burp mode.** In this mode mitmdump runs `--mode upstream:http://127.0.0.1:8080`. All the steps above still apply before the request reaches Burp. Burp's CA is trusted with `ssl_verify_upstream_trusted_ca`. `ssl_insecure` is a documented opt-in alternative.
 
-**Infrastructure traffic** *(proposal)*: LLM API calls do not go through the target proxy in local mode. In Docker mode, the engine container sits on an internal-only network. The proxy forwards only (a) in-scope target traffic and (b) the configured LLM endpoint host or hosts, as TLS passthrough (`ignore_hosts`). That traffic is logged as metadata only and is never available to agents as target data.
+**Infrastructure traffic** *(owner-confirmed)*: in local mode, LLM API calls do not go through the target proxy. In Docker mode, the engine container sits on an internal-only network with **no direct internet access**. The proxy forwards only (a) in-scope target traffic and (b) the configured LLM provider host or hosts, as TLS passthrough (`ignore_hosts`), so they are not decrypted. For provider traffic, the proxy logs **metadata only**: timestamp, host, port, and byte counts where available. Prompt bodies, responses and API keys are never logged or stored. Provider traffic is never available to agents as target data.
 
 ## 8. LLM layer
 
