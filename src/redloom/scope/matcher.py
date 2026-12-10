@@ -229,11 +229,49 @@ class ScopeMatcher:
         decision = self.check(url)
         if not decision.allowed:
             return decision
+        return self._check_ip(parse_url(url), resolved_ip, decision)
+
+    def check_connection(
+        self, scheme: str, host: str, port: int, resolved_ip: str | None = None
+    ) -> Decision:
+        """Check a server connection (no path known yet), as the proxy does before connecting.
+
+        Allowed when some in-scope entry covers scheme/host/port (ignoring URL path prefixes)
+        and no out-of-scope entry covers the whole host (out-of-scope URL entries with a path
+        are left to the per-request check). With ``resolved_ip`` the DNS checks of
+        ``check_resolved`` apply too.
+        """
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"  # bare IPv6 literal from a socket address
+        raw = f"{scheme}://{host}:{port}/"
+        try:
+            parsed = parse_url(f"{scheme}://{parse_host(host).for_url}:{port}/")
+        except UrlRejected as exc:
+            return Decision(False, raw, f"rejected connection target: {exc}")
+        normalized = str(parsed)
+        for rule in self.out_of_scope:
+            if rule.path_prefix == "/" and rule.matches(parsed):
+                return Decision(False, normalized, f"matches out-of-scope entry {rule.label}", rule)
+        rule = next(
+            (
+                r
+                for r in self.in_scope
+                if r._host_matches(parsed.host) and r._scheme_port_matches(parsed)
+            ),
+            None,
+        )
+        if rule is None:
+            return Decision(False, normalized, "no in-scope entry covers this scheme/host/port")
+        decision = Decision(True, normalized, f"matches in-scope entry {rule.label}", rule)
+        if resolved_ip is None:
+            return decision
+        return self._check_ip(parsed, resolved_ip, decision)
+
+    def _check_ip(self, parsed: ParsedUrl, resolved_ip: str, decision: Decision) -> Decision:
         try:
             ip = parse_ip(resolved_ip)
         except UrlRejected as exc:
             return Decision(False, decision.url, f"unusable resolved address: {exc}")
-        parsed = parse_url(url)
         for rule in self.out_of_scope:
             if rule.kind in ("cidr", "host") and rule.covers_ip(ip):
                 return Decision(

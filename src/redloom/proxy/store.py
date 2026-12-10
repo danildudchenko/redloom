@@ -1,0 +1,170 @@
+"""``flows.db``: every request the proxy saw, allowed or blocked, with agent/task tags.
+
+This is run data (it can hold identity tokens and target responses). It lives under the run
+directory, which is git-ignored, and is never sent anywhere.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
+MAX_BODY_BYTES = 1_048_576  # stored per body; larger bodies are truncated and flagged
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS flows (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts               REAL NOT NULL,
+    run_id           TEXT,
+    agent            TEXT,
+    task             TEXT,
+    kind             TEXT NOT NULL,          -- http | connect | server_connect | tcp | websocket
+    method           TEXT,
+    url              TEXT,
+    host             TEXT,
+    port             INTEGER,
+    status           INTEGER,
+    blocked          INTEGER NOT NULL DEFAULT 0,
+    block_category   TEXT,                   -- out-of-scope | kill-switch | forbidden | ...
+    block_reason     TEXT,
+    request_headers  TEXT,                   -- JSON list of [name, value]
+    request_body     BLOB,
+    response_headers TEXT,
+    response_body    BLOB,
+    truncated        INTEGER NOT NULL DEFAULT 0,
+    duration_ms      REAL,
+    error            TEXT
+);
+CREATE INDEX IF NOT EXISTS flows_blocked ON flows(blocked);
+CREATE TABLE IF NOT EXISTS events (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts     REAL NOT NULL,
+    kind   TEXT NOT NULL,                    -- approval | backoff | budget | kill | ...
+    detail TEXT NOT NULL                     -- JSON
+);
+"""
+
+
+COLUMNS = frozenset(
+    [
+        "ts",
+        "run_id",
+        "agent",
+        "task",
+        "kind",
+        "method",
+        "url",
+        "host",
+        "port",
+        "status",
+        "blocked",
+        "block_category",
+        "block_reason",
+        "request_headers",
+        "request_body",
+        "response_headers",
+        "response_body",
+        "truncated",
+        "duration_ms",
+        "error",
+    ]
+)
+
+
+def _check_columns(names: Iterable[str]) -> None:
+    unknown = set(names) - COLUMNS
+    if unknown:
+        raise ValueError(f"unknown flows columns: {sorted(unknown)}")
+
+
+def _headers_json(headers: Iterable[tuple[str, str]] | None) -> str | None:
+    if headers is None:
+        return None
+    return json.dumps([[k, v] for k, v in headers])
+
+
+def _cap(body: bytes | None) -> tuple[bytes | None, bool]:
+    if body is None or len(body) <= MAX_BODY_BYTES:
+        return body, False
+    return body[:MAX_BODY_BYTES], True
+
+
+class FlowStore:
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    def insert(self, **fields: Any) -> int:
+        fields.setdefault("ts", time.time())
+        for key in ("request_body", "response_body"):
+            if key in fields:
+                fields[key], truncated = _cap(fields[key])
+                if truncated:
+                    fields["truncated"] = 1
+        for key in ("request_headers", "response_headers"):
+            if key in fields:
+                fields[key] = _headers_json(fields[key])
+        _check_columns(fields)
+        names = ", ".join(fields)
+        marks = ", ".join("?" for _ in fields)
+        with self._lock:
+            cur = self._db.execute(
+                f"INSERT INTO flows ({names}) VALUES ({marks})",  # noqa: S608 - fixed column names
+                tuple(fields.values()),
+            )
+            return int(cur.lastrowid or 0)
+
+    def update(self, flow_id: int, **fields: Any) -> None:
+        if "response_body" in fields:
+            fields["response_body"], truncated = _cap(fields["response_body"])
+            if truncated:
+                fields["truncated"] = 1
+        if "response_headers" in fields:
+            fields["response_headers"] = _headers_json(fields["response_headers"])
+        _check_columns(fields)
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        with self._lock:
+            self._db.execute(
+                f"UPDATE flows SET {assignments} WHERE id = ?",  # noqa: S608 - fixed column names
+                (*fields.values(), flow_id),
+            )
+
+    def event(self, kind: str, **detail: Any) -> None:
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO events (ts, kind, detail) VALUES (?, ?, ?)",
+                (time.time(), kind, json.dumps(detail, default=str)),
+            )
+
+    def rows(self, where: str = "1=1", params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        """Read helper for tests, the control API and agent tools."""
+        with self._lock:
+            cur = self._db.execute(
+                f"SELECT * FROM flows WHERE {where} ORDER BY id",  # noqa: S608 - internal callers
+                params,
+            )
+            names = [c[0] for c in cur.description]
+            return [dict(zip(names, row, strict=True)) for row in cur.fetchall()]
+
+    def events(self, kind: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if kind is None:
+                cur = self._db.execute("SELECT ts, kind, detail FROM events ORDER BY id")
+            else:
+                cur = self._db.execute(
+                    "SELECT ts, kind, detail FROM events WHERE kind = ? ORDER BY id", (kind,)
+                )
+            return [{"ts": t, "kind": k, **json.loads(d)} for t, k, d in cur.fetchall()]

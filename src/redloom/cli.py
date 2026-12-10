@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -60,6 +61,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="start a run against the target in the scope file")
     run.add_argument("--scope", type=Path, required=True, help="scope file (required)")
+
+    proxy = sub.add_parser(
+        "proxy", help="run the scope-enforcing interception proxy on its own (no agents)"
+    )
+    proxy.add_argument("--scope", type=Path, required=True, help="scope file (required)")
+    proxy.add_argument("--run-id", default=None, help="run id (default: proxy-<timestamp>)")
+    proxy.add_argument("--port", type=int, default=8081, help="listen port on 127.0.0.1")
+    proxy.add_argument(
+        "--upstream", default=None, metavar="HOST:PORT", help="chain into Burp, e.g. 127.0.0.1:8080"
+    )
+    proxy.add_argument(
+        "--allow-untagged",
+        action="store_true",
+        help="allow requests without X-Redloom-Agent (e.g. your browser); recorded as 'operator'",
+    )
 
     kill = sub.add_parser("kill", help="trigger the kill switch of a run")
     target = kill.add_mutually_exclusive_group(required=True)
@@ -142,6 +158,59 @@ def _cmd_run(scope_path: Path) -> int:
     return EXIT_NOT_IMPLEMENTED
 
 
+def _parse_upstream(text: str) -> tuple[str, int] | None:
+    host, sep, port = text.rpartition(":")
+    if not sep or not host or not port.isdigit() or not 0 < int(port) < 65536:
+        return None
+    return host.strip("[]"), int(port)
+
+
+def _cmd_proxy(settings: Settings, args: argparse.Namespace) -> int:
+    scope = _load_scope_or_report(args.scope)
+    if scope is None:
+        print("redloom: refusing to start the proxy without a valid scope file", file=sys.stderr)
+        return EXIT_SCOPE_INVALID
+    upstream = None
+    if args.upstream is not None and (upstream := _parse_upstream(args.upstream)) is None:
+        print(f"redloom: --upstream must be HOST:PORT, got {args.upstream!r}", file=sys.stderr)
+        return EXIT_USAGE
+    run_id = args.run_id or time.strftime("proxy-%Y%m%d-%H%M%S")
+    if "/" in run_id or "\\" in run_id or run_id in ("", ".", ".."):
+        print(f"redloom: invalid run id {run_id!r}", file=sys.stderr)
+        return EXIT_USAGE
+
+    import asyncio
+
+    from redloom.proxy.addon import RedloomAddon
+    from redloom.proxy.runner import ProxySettings, start_proxy
+
+    run_dir = settings.runs_dir / run_id
+    proxy_settings = ProxySettings(listen_port=args.port, upstream=upstream)
+
+    async def serve() -> None:
+        addon = RedloomAddon(
+            scope, run_dir, run_id=run_id, allow_untagged=args.allow_untagged, upstream=upstream
+        )
+        proxy = await start_proxy(addon, proxy_settings)
+        host, port = proxy.address
+        print(f"proxy listening on http://{host}:{port}  (scope: {scope.data.engagement.name})")
+        print(f"  run dir:   {run_dir}  (flows.db; stop traffic with: redloom kill {run_id})")
+        print(f"  CA cert:   {proxy_settings.confdir.expanduser() / 'mitmproxy-ca-cert.pem'}")
+        if upstream:
+            print(f"  upstream:  http://{upstream[0]}:{upstream[1]} (scope is enforced first)")
+        sys.stdout.flush()
+        try:
+            await proxy.task
+        finally:
+            addon.store.close()
+
+    try:
+        asyncio.run(serve())
+    except KeyboardInterrupt:
+        print("proxy stopped")
+    return EXIT_OK
+
+
 def _cmd_kill(settings: Settings, run_id: str | None, run_dir: Path | None, reason: str) -> int:
     if run_dir is None:
         if run_id is None:
@@ -183,6 +252,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_USAGE  # pragma: no cover - argparse exits
     if args.command == "run":
         return _cmd_run(args.scope)
+    if args.command == "proxy":
+        return _cmd_proxy(settings, args)
     if args.command == "kill":
         return _cmd_kill(settings, args.run_id, args.run_dir, args.reason)
 

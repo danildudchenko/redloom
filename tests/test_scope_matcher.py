@@ -145,18 +145,14 @@ def test_redirect_target_is_checked_independently(scope):
     """A 3xx Location pointing out of scope is a new request and must be blocked on its own.
 
     The matcher has no notion of 'followed from an allowed URL'; this pins that behaviour.
-    The end-to-end version (proxy sees the redirected request) is below, pending feat/proxy.
+    The end-to-end version through the proxy is in test_proxy_addon.py.
     """
     assert scope.matcher.check("https://allowed.test/login").allowed
     assert not scope.matcher.check("https://evil.test/after-redirect").allowed
 
 
-@pytest.mark.skip(reason="PENDING(feat/proxy): needs the mitmproxy addon and a local test server")
-def test_redirect_to_out_of_scope_host_blocked_by_proxy():
-    """Plan: local server on allowed host returns 302 Location: http://evil.test/; a client with
-    follow-redirects through the proxy must get the proxy's 403 block for the second hop, and
-    flows.db must record the hop as blocked."""
-    raise AssertionError("implemented in feat/proxy")
+# The end-to-end version (a redirect-following client through the real proxy) is
+# tests/test_proxy_addon.py::test_redirect_to_out_of_scope_host_blocked_by_proxy.
 
 
 DNS_CASES = [
