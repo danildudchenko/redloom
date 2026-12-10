@@ -70,6 +70,8 @@ Full design: [docs/architecture.md](docs/architecture.md).
 
 ## What works today
 
+Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+
 ```bash
 uv sync
 uv run redloom scope validate examples/scope.example.yaml

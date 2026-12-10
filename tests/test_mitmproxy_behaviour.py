@@ -69,6 +69,13 @@ def run(coro):
     return asyncio.run(coro)
 
 
+def test_pinned_against_mitmproxy_12():
+    """The behaviours below were verified on 12.x (and earlier on 11.0.2, unchanged)."""
+    from mitmproxy.version import VERSION
+
+    assert VERSION.split(".")[0] == "12"
+
+
 # --------------------------------------------------------------------------- ignore_hosts
 
 

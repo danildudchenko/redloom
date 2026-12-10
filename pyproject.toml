@@ -5,18 +5,18 @@ description = "Self-hosted multi-agent assistant for authorized web app and API 
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 authors = [{ name = "Danylo Dudchenko and Redloom contributors" }]
 classifiers = [
   "Development Status :: 2 - Pre-Alpha",
   "Intended Audience :: Information Technology",
   "Topic :: Security",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
-  "mitmproxy>=11,<13",
+  "mitmproxy>=12.1,<13",
   "pydantic>=2.7,<3",
   "pyyaml>=6.0,<7",
 ]
@@ -48,7 +48,7 @@ addopts = "-ra"
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 src = ["src", "tests"]
 
 [tool.ruff.lint]

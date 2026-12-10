@@ -21,7 +21,7 @@ Thanks for your interest. Redloom is pre-alpha and maintained by one person, so 
 ## Development
 
 ```bash
-uv sync                 # Python 3.11+
+uv sync                 # Python 3.12+ (mitmproxy 12.x needs it)
 uv run ruff check .
 uv run ruff format --check .
 uv run pytest
