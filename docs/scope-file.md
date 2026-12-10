@@ -104,7 +104,7 @@ rules:
   - The connection is **blocked** if that IP is in an out-of-scope `cidr`/IP entry.
   - With this option on (the default), it is also blocked when an in-scope **hostname** resolves to a loopback, private, link-local or reserved address that no in-scope IP/CIDR entry covers. This guards against DNS rebinding and requests to cloud metadata such as `169.254.169.254`.
   - `localhost` and `*.localhost` may resolve to loopback.
-  - For labs where internal names resolve to private IPs, add those IPs or CIDRs to `in_scope`, or set this option to `false`. Out-of-scope ranges are enforced either way.
+  - For labs where internal names resolve to private IPs, add those IPs or CIDRs to `in_scope`, or set this option to `false`. Out-of-scope ranges are enforced either way. `redloom run` and `redloom proxy` print a warning at startup when it is `false`.
   - The proxy applies this at connection time: it resolves the hostname itself, checks each answer and pins the connection to the IP that passed. The tool-layer pre-check and `redloom scope check` (without `--resolved-ip`) do not resolve DNS; the proxy is the enforcement point. In upstream (Burp) mode, Burp resolves the name, so this check cannot apply there.
 
 - Path patterns in `require_for.paths` and `forbidden` are shell-style globs on the path without the query string. `*` also matches `/`. They are matched case-insensitively against every interpretation of the path (decoded `%2e`/`%2f`, collapsed slashes, dot segments removed); if any interpretation matches, the rule applies.
