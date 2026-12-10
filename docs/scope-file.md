@@ -4,7 +4,15 @@ Redloom **refuses to run without a valid scope file**. The file defines what may
 
 Example: [`examples/scope.example.yaml`](../examples/scope.example.yaml).
 
-Status: format v1 is a **plan**. The loader and validator arrive in milestone M2 ([roadmap.md](roadmap.md)).
+Status: format v1. The loader, validator and matcher are implemented in `src/redloom/scope/` (milestone M2). Proxy-side enforcement arrives in M3.
+
+Manual checks:
+
+```bash
+redloom scope validate scope.yaml                 # VALID, or every refusal reason
+redloom scope check scope.yaml https://host/path  # ALLOWED / BLOCKED with the rule or reason
+redloom scope check scope.yaml https://host/ --resolved-ip 10.0.0.5   # include the DNS check
+```
 
 ## Refusal conditions
 
@@ -19,8 +27,9 @@ Status: format v1 is a **plan**. The loader and validator arrive in milestone M2
 - an in-scope entry is broader than allowed:
   - a bare `*`
   - a TLD wildcard such as `*.com`
-  - a CIDR wider than `/16`
-  - an entry that matches every host
+  - a CIDR wider than `/16` (IPv6: wider than `/112`, the same address count)
+  - a wildcard anywhere except as the whole first label (`api.*.example.test`)
+- any entry is malformed. Examples: a URL with a query string, fragment or userinfo; a non-http(s) scheme; a non-canonical numeric host; a CIDR with host bits set
 - `rules.approval.mode: allow` with `environment: production`
 - an identity references a `value_env` variable that is not set (warning; the identity is disabled)
 
@@ -47,10 +56,11 @@ Must be `1`.
 
 | Entry | Matches |
 |---|---|
-| `url: "https://app.example.test/api/"` | Same scheme, same host (case-insensitive, IDNA-normalised), same port (explicit, or the scheme default), and a path that starts with the given path **at a segment boundary**. `/api/` matches `/api/users` but not `/apiv2`. The query string is ignored. |
-| `host: "app.example.test"` | Exact host. Optional `schemes` (default `[http, https]`) and `ports` (default: the scheme defaults 80 and 443). |
+| `url: "https://app.example.test/api/"` | Same scheme, same host (case-insensitive), same port (explicit, or the scheme default), and a path that starts with the given path **at a segment boundary**. `/api/` matches `/api` and `/api/users` but not `/apiv2`. The query string is ignored. |
+| `host: "app.example.test"` | Exact host. Optional `schemes` (default `[http, https]`) and `ports`. Without `ports`, only each scheme's default port is allowed (80 for http, 443 for https). |
 | `host: "*.example.test"` | Any subdomain at any depth. It does **not** match the apex `example.test` (list that separately). |
-| `cidr: "10.10.0.0/24"` | Requests whose host is a **literal IP** inside the range. Hostnames are not resolved for this check in v1 (planned later, with DNS-rebinding care). |
+| `host: "192.0.2.10"` / `host: "[2001:db8::10]"` | One IP address. Use canonical dotted-decimal IPv4, or bracketed IPv6. |
+| `cidr: "10.10.0.0/24"` | Requests whose host is a **literal IP** inside the range. The same port and scheme defaults as `host` apply. Also used by the DNS check below. |
 
 Rules:
 
@@ -58,6 +68,19 @@ Rules:
 - Matching is done on the URL the proxy actually forwards: absolute-form or `Host` for HTTP, and the `CONNECT` target or SNI plus `Host` for HTTPS. If they disagree (`Host` ≠ CONNECT target), the request is blocked.
 - Each redirect hop is a separate request and is checked separately.
 - Userinfo in URLs (`user@host`) is rejected.
+- **Out-of-scope entries are interpreted broadly.**
+  - An out-of-scope `host` or `cidr` entry without `ports`/`schemes` blocks every port and scheme.
+  - An out-of-scope `url` entry blocks both http and https. If the URL has an explicit non-default port, the block applies only to that port.
+- **Paths.**
+  - Requests are matched against every plausible server-side reading of the path. That means raw, with `%2e`/`%2f`/percent-escapes decoded, with repeated slashes merged, and with `.`/`..` segments resolved.
+  - An out-of-scope prefix blocks if **any** reading matches, compared case-insensitively.
+  - An in-scope `url` prefix allows only if **every** reading matches, compared case-sensitively.
+- **Strict URL parsing.** Anything ambiguous is blocked, never guessed. The parser is `src/redloom/scope/urls.py`, shared by the tools and the proxy.
+  - Non-ASCII hostnames are refused: write IDNs in punycode (`xn--…`) in the scope file. Requests are compared in punycode, so a lookalike such as Cyrillic `а` never equals `a`.
+  - Numeric hosts must be canonical dotted-decimal: `2130706433`, `0177.0.0.1`, `0x7f.0.0.1` and `127.1` are refused.
+  - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is treated as the IPv4 address.
+  - Backslashes, control characters, whitespace, percent-encoded hosts, IPv6 zone IDs and empty labels are refused.
+  - One trailing dot is the same name (`allowed.test.` = `allowed.test`).
 
 ### `rules` (optional; defaults shown)
 
@@ -73,7 +96,16 @@ rules:
       paths: []            # glob patterns on path
       max_body_bytes: 65536
   forbidden: []            # list of {methods, paths}; always blocked
+  dns:
+    block_private_resolution: true
 ```
+
+- `dns.block_private_resolution`: when the proxy connects, it checks the IP that the hostname resolved to (`ScopeMatcher.check_resolved`).
+  - The connection is **blocked** if that IP is in an out-of-scope `cidr`/IP entry.
+  - With this option on (the default), it is also blocked when an in-scope **hostname** resolves to a loopback, private, link-local or reserved address that no in-scope IP/CIDR entry covers. This guards against DNS rebinding and requests to cloud metadata such as `169.254.169.254`.
+  - `localhost` and `*.localhost` may resolve to loopback.
+  - For labs where internal names resolve to private IPs, add those IPs or CIDRs to `in_scope`, or set this option to `false`. Out-of-scope ranges are enforced either way.
+  - **Known v1 limitation:** this check only takes effect once the proxy addon calls it at connection time (M3). The tool-layer pre-check and `redloom scope check` (without `--resolved-ip`) do not resolve DNS.
 
 - Requests that match `require_for` (any listed method, any listed path pattern, or a body larger than `max_body_bytes`) go to the approval gate.
 - Requests that match `forbidden` are blocked outright, even if the operator would approve them. This is meant for actions the client said must never happen.
