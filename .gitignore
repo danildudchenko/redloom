@@ -41,5 +41,10 @@ reports/
 .DS_Store
 Thumbs.db
 
-# Claude Code local settings
-.claude/settings.local.json
+# Claude Code local files
+.claude/
+
+# Redloom local runtime files
+KILL
+KILL.tmp-*
+redloom.toml

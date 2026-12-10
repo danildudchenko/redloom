@@ -18,7 +18,7 @@ Thanks for your interest. Redloom is pre-alpha and maintained by one person, so 
 - **PortSwigger MCP server** (GPLv3): talk to it over the network only. Never copy its code.
 - New dependencies must have a licence compatible with Apache-2.0 and must be pinned in the lockfile.
 
-## Development (once code lands)
+## Development
 
 ```bash
 uv sync                 # Python 3.11+

@@ -4,13 +4,24 @@
 
 Redloom runs a team of LLM agents against **one authorized target at a time**, for the pentester running it. The agents hunt automatically. You can steer them at any moment, and everything they find streams into a queue: **verified findings** with proof, and **leads** for you to follow up. Verified findings are written up as report-ready entries.
 
-> **Status: pre-alpha.** This repository currently contains research and design documents only. Nothing described below is implemented yet. See [docs/roadmap.md](docs/roadmap.md).
+> **Status: pre-alpha.** Redloom does not test targets yet. What works today is the safety foundation: the scope file gate, the URL scope matcher, and the kill switch. See [What works today](#what-works-today) and [docs/roadmap.md](docs/roadmap.md).
 
 ## Authorized use only
 
-Redloom is for security testing **you are explicitly authorized to perform**: a signed engagement, your own systems, or an intentionally vulnerable lab. It will not start without a scope file that records that authorization, and it enforces that scope in code. You are responsible for staying within your authorization and the law. See [SECURITY.md](SECURITY.md#responsible-use).
+Redloom is for security testing **you are explicitly authorized to perform**: a signed engagement, your own systems, or an intentionally vulnerable lab. It refuses to start without a valid scope file that records that authorization. Scope is checked in code by a strict matcher; blocking at the proxy arrives in the next milestone. You are responsible for staying within your authorization and the law. See [SECURITY.md](SECURITY.md#responsible-use).
 
 Redloom is not, and will not become, a tool for malware, evasion, persistence, credential theft from end users, or attacking anyone who has not authorized the test.
+
+## What works today
+
+- **Scope gate:** `redloom run --scope <file>` refuses to start unless the scope file is valid (authorization note and dates, no over-broad entries, production safety rules). The agent engine itself is not built yet, so a valid scope currently ends with "not implemented".
+- **Scope tools:**
+  - `redloom scope validate <scope.yaml>`: prints VALID, or every refusal reason.
+  - `redloom scope check <scope.yaml> <url> [--resolved-ip IP]`: prints ALLOWED or BLOCKED with the matching rule or reason. Hardened against userinfo, IP-encoding, IDN lookalike, trailing-dot, path-traversal and subdomain tricks.
+- **Kill switch primitive:** `redloom kill <run-id>` or `--run-dir <dir>`.
+- **Config:** `redloom config [--json]`.
+
+**Next:** M3, the mitmproxy addon (flow recording, scope blocking at the proxy, kill switch and pacing in the proxy, agent proxy tools). Then Burp upstream mode, LLM providers, agents, hybrid CLI, Docker sandbox and CI.
 
 ## Who it is for
 
@@ -32,8 +43,8 @@ Redloom learns a lot from [Strix](https://github.com/usestrix/strix) (Apache-2.0
 
 | | Strix (upstream, read Dec 2026) | Redloom |
 |---|---|---|
-| **Scope** | Given to the model in the prompt (`strix/agents/prompts/scope.jinja`). Proxy scope presets filter what tools display. We found no code-level block of out-of-scope requests in the repository. | A mandatory scope file, enforced in **code** in both the tool layer and the proxy. Out-of-scope requests are blocked and logged, and never sent. |
-| **Runtime installs** | The system prompt permits `pip`/`apt`/`npm` installs at runtime (`strix/agents/prompts/system_prompt.jinja`). A third-party report demonstrates a target-planted fake error leading to a malicious install in v1.0.2 ([ez-lbz/strix-vul-report](https://github.com/ez-lbz/strix-vul-report)). | A **pinned tool set** with no package installs or generic shell at runtime. Target content is labelled as untrusted data in agent context. The sandbox runs as non-root without sudo. |
+| **Scope** | Given to the model in the prompt (`strix/agents/prompts/scope.jinja`). Proxy scope presets filter what tools display. We found no code-level block of out-of-scope requests in the repository. | A mandatory scope file, checked in **code** by a strict, shared matcher (implemented). Blocking and logging out-of-scope requests at the proxy and tool layers is planned for M3. |
+| **Runtime installs** | The system prompt permits `pip`/`apt`/`npm` installs at runtime (`strix/agents/prompts/system_prompt.jinja`). A third-party report demonstrates a target-planted fake error leading to a malicious install in v1.0.2 ([ez-lbz/strix-vul-report](https://github.com/ez-lbz/strix-vul-report)). | Planned: a **pinned tool set** with no package installs or generic shell at runtime. Target content is labelled as untrusted data in agent context. The sandbox runs as non-root without sudo. |
 
 ## Architecture
 
@@ -58,11 +69,19 @@ Details: [docs/architecture.md](docs/architecture.md).
 
 ## Quickstart
 
-*Not available yet.* The planned flow is:
+What works today:
 
 ```bash
 uv sync
-cp .env.example .env                    # add your LLM key
+uv run redloom scope validate examples/scope.example.yaml
+uv run redloom scope check examples/scope.example.yaml http://localhost:3000/
+uv run pytest
+```
+
+Planned flow once the engine lands:
+
+```bash
+cp .env.example .env                              # add your LLM key
 cp examples/scope.example.yaml scope.local.yaml   # edit for your target
 redloom run --scope scope.local.yaml
 ```

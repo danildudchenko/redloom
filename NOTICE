@@ -18,5 +18,5 @@ Design references (no code incorporated)
 - Strix, https://github.com/usestrix/strix (Apache License 2.0,
   Copyright 2025 OmniSecure Inc.). Redloom is not affiliated with or
   endorsed by the Strix project or OmniSecure Inc.
-- mitmproxy, https://mitmproxy.org (MIT License). Used as a runtime
-  dependency, not vendored.
+- mitmproxy, https://mitmproxy.org (MIT License). Planned runtime
+  dependency (milestone M3); not vendored.

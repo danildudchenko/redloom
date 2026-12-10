@@ -1,6 +1,6 @@
 # Redloom architecture (stage 1 plan)
 
-Status: **plan**. None of this is implemented yet. Sections marked *(proposal)* need owner confirmation before they are built.
+Status: **plan, partly implemented.** The scope loader, matcher, kill switch and CLI exist (M1–M2, `src/redloom/`); everything else is planned. Sections marked *(proposal)* need owner confirmation before they are built.
 
 Research behind these choices: [research/strix.md](research/strix.md), [research/artex-design-notes.md](research/artex-design-notes.md), [research/comparison.md](research/comparison.md), [research/interceptor.md](research/interceptor.md).
 
