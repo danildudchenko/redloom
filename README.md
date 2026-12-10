@@ -2,7 +2,7 @@
 
 **Self-hosted, multi-agent assistant for authorized web application and API penetration testing.**
 
-> **Status: pre-alpha.** Redloom does not test targets yet. The safety foundation is built and tested: the scope file gate, the strict URL scope matcher and the kill switch. The proxy, agents and UI come next. See [Roadmap](#roadmap).
+> **Status: pre-alpha.** Redloom does not test targets yet. The safety foundation is built and tested: the scope file gate, the strict URL scope matcher, the kill switch, and the scope-enforcing interception proxy. The agents and UI come next. See [Roadmap](#roadmap).
 
 ## The idea
 
@@ -44,7 +44,7 @@ flowchart LR
 
 **2. One strict matcher (built).** A single URL parser and matcher answers "is this request in scope?" for every layer. It rejects ambiguous URLs instead of guessing: userinfo, backslashes, non-canonical IPs such as `0x7f.1`, and raw Unicode hosts. It also checks several normalized forms of the path. A request is allowed only if *every* form is in scope, and out-of-scope always wins.
 
-**3. Proxy as the choke point (next, M3).** All agent traffic goes through mitmproxy with a Redloom addon. The addon handles each request in this order:
+**3. Proxy as the choke point (built, M3 in progress).** All agent traffic goes through mitmproxy with a Redloom addon. The addon handles each request in this order:
 
 1. strip agent tags
 2. kill switch
@@ -83,7 +83,8 @@ uv run pytest
 | `redloom scope validate FILE` | Prints `VALID`, or every reason the file is refused. |
 | `redloom scope check FILE URL [--resolved-ip IP]` | Prints `ALLOWED` or `BLOCKED` with the matching rule or reason. `--resolved-ip` also applies the DNS-rebinding guard. |
 | `redloom run --scope FILE` | Validates the scope and refuses to start without a valid one. The engine is not built yet, so a valid scope currently ends with "not implemented". |
-| `redloom kill RUN_ID` / `--run-dir DIR` | Writes the kill file that the engine and proxy will watch. |
+| `redloom proxy --scope FILE [--port 8081] [--upstream HOST:PORT] [--allow-untagged]` | Runs the scope-enforcing proxy on its own (no agents yet). Requests need an `X-Redloom-Agent` header unless `--allow-untagged`. Everything is recorded in `runs/<id>/flows.db`. |
+| `redloom kill RUN_ID` / `--run-dir DIR` | Writes the kill file; the proxy refuses all traffic from then on (503). |
 | `redloom config [--json]` | Shows the effective configuration (defaults < `redloom.toml` < `REDLOOM_*` env vars). |
 
 Once the engine lands, the flow will be:
@@ -97,7 +98,7 @@ Once the engine lands, the flow will be:
 |---|---|---|
 | M1 | Package skeleton, CLI, config, logging | done |
 | M2 | Scope loader, strict matcher, kill switch | done |
-| M3 | mitmproxy addon: scope blocking, recording, approvals, pacing | next |
+| M3 | mitmproxy addon: scope blocking, recording, approvals, pacing | in progress (addon done; control API and agent tools next) |
 | M4 | Burp upstream mode | planned |
 | M5 | LLM providers | planned |
 | M6 | Agents: orchestrator, recon, verifier | planned |
@@ -113,7 +114,7 @@ Redloom learns a lot from [Strix](https://github.com/usestrix/strix) (Apache-2.0
 
 | | Strix (upstream, read Dec 2026) | Redloom |
 |---|---|---|
-| **Scope** | Given to the model in the prompt (`strix/agents/prompts/scope.jinja`). We found no code-level block of out-of-scope requests in the repository. | A mandatory scope file, checked in code by a shared matcher (built). Blocking at the proxy and tool layers lands in M3. |
+| **Scope** | Given to the model in the prompt (`strix/agents/prompts/scope.jinja`). We found no code-level block of out-of-scope requests in the repository. | A mandatory scope file, checked in code by a shared matcher. The proxy blocks and logs out-of-scope requests before they are sent (built); the tool-layer pre-check lands with the agent tools. |
 | **Runtime installs** | The system prompt permits `pip`/`apt`/`npm` installs at runtime (`strix/agents/prompts/system_prompt.jinja`). A third-party report shows a target-planted fake error leading to a malicious install in v1.0.2 ([ez-lbz/strix-vul-report](https://github.com/ez-lbz/strix-vul-report)). | Planned: a pinned tool set with no package installs or generic shell at runtime, target content labelled as untrusted, and a non-root sandbox without sudo. |
 
 ## Documentation

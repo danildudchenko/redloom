@@ -105,8 +105,9 @@ rules:
   - With this option on (the default), it is also blocked when an in-scope **hostname** resolves to a loopback, private, link-local or reserved address that no in-scope IP/CIDR entry covers. This guards against DNS rebinding and requests to cloud metadata such as `169.254.169.254`.
   - `localhost` and `*.localhost` may resolve to loopback.
   - For labs where internal names resolve to private IPs, add those IPs or CIDRs to `in_scope`, or set this option to `false`. Out-of-scope ranges are enforced either way.
-  - **Known v1 limitation:** this check only takes effect once the proxy addon calls it at connection time (M3). The tool-layer pre-check and `redloom scope check` (without `--resolved-ip`) do not resolve DNS.
+  - The proxy applies this at connection time: it resolves the hostname itself, checks each answer and pins the connection to the IP that passed. The tool-layer pre-check and `redloom scope check` (without `--resolved-ip`) do not resolve DNS; the proxy is the enforcement point. In upstream (Burp) mode, Burp resolves the name, so this check cannot apply there.
 
+- Path patterns in `require_for.paths` and `forbidden` are shell-style globs on the path without the query string. `*` also matches `/`. They are matched case-insensitively against every interpretation of the path (decoded `%2e`/`%2f`, collapsed slashes, dot segments removed); if any interpretation matches, the rule applies.
 - Requests that match `require_for` (any listed method, any listed path pattern, or a body larger than `max_body_bytes`) go to the approval gate.
 - Requests that match `forbidden` are blocked outright, even if the operator would approve them. This is meant for actions the client said must never happen.
 - With `environment: production`, if `require_for.methods` is not set it defaults to all state-changing methods.

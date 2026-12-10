@@ -1,6 +1,6 @@
 # Redloom architecture (stage 1 plan)
 
-Status: **plan, partly implemented.** The scope loader, matcher, kill switch and CLI exist (M1–M2, `src/redloom/`); everything else is planned. Sections marked *(proposal)* need owner confirmation before they are built.
+Status: **plan, partly implemented.** The scope loader, matcher, kill switch and CLI (M1–M2) and the proxy addon (M3, in progress: section 7) exist in `src/redloom/`; everything else is planned. Sections marked *(proposal)* need owner confirmation before they are built.
 
 Research behind these choices: [research/strix.md](research/strix.md), [research/artex-design-notes.md](research/artex-design-notes.md), [research/comparison.md](research/comparison.md), [research/interceptor.md](research/interceptor.md).
 
@@ -163,6 +163,26 @@ For every request, the addon performs these steps in order:
 6. **Noise governor.** A per-host token bucket and a global concurrency cap apply. On `429` or `503` from the target, the addon backs off exponentially and raises a lead such as "rate limiting observed". The request budget is decremented.
 7. **Identification.** The configured User-Agent suffix and/or header is added.
 8. **Recording.** The request and response are stored in `flows.db` with tags, timing and blocked status.
+
+Before any socket to the target is opened, two more checks run *(implemented in M3)*:
+
+- **CONNECT** to an out-of-scope `host:port` is answered with `403`; no tunnel and no server socket are opened.
+- **Server connect.** The destination (and the TLS server name, if any) is re-checked. Redloom resolves the hostname itself, applies `check_resolved` (out-of-scope ranges, DNS rebinding guard) to each answer, and **pins** the connection to the first IP that passes, so a second DNS answer cannot redirect it. In upstream mode the only allowed server connection is the upstream proxy.
+
+The scope check at step 3 covers the **destination and the `Host` header**: an in-scope server with `Host: other-client.example` (another virtual host behind the same IP) is blocked. Any exception inside a check blocks the request (fail closed).
+
+mitmproxy options that Redloom always sets, because each one would otherwise be a way around the addon (`redloom/proxy/runner.py`, pinned by `tests/test_mitmproxy_behaviour.py`):
+
+| Option | Value | Why |
+|---|---|---|
+| `ignore_hosts`, `allow_hosts`, `tcp_hosts`, `udp_hosts` | empty | Ignored hosts are tunnelled **un-inspected**: no addon sees them, so they are a bypass, not a blocklist. |
+| `connection_strategy` | `lazy` | The default `eager` opens a server socket as soon as CONNECT arrives, before any request is checked. |
+| `rawtcp` | off | Non-HTTP bytes in a tunnel are refused instead of relayed. |
+| `http3` | off | HTTP/3 is not intercepted; clients must use TCP (`--disable-quic` for Chromium). |
+| `listen_host` / `block_global` | `127.0.0.1` / on | Only local clients. |
+| `confdir` | `~/.redloom/mitmproxy` | Redloom's CA is kept apart from any personal `~/.mitmproxy`. |
+
+mitmproxy's own `block_list` option is not used for scope: its `~d` filter is an unanchored regex (`~d allowed.test` also matches `allowed.test.attacker.example`).
 
 The **control API** (local only, token in `runs/<id>/api.token`) provides health, the kill switch on/off, pending approvals and decide, stats, and scope reload, which is operator-only and logged.
 
