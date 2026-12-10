@@ -100,8 +100,8 @@ Once the engine lands, the flow will be:
 |---|---|---|
 | M1 | Package skeleton, CLI, config, logging | done |
 | M2 | Scope loader, strict matcher, kill switch | done |
-| M3 | mitmproxy addon, control API, agent proxy tools | done (on `feat/proxy`) |
-| M4 | Burp upstream mode | planned |
+| M3 | mitmproxy addon, control API, agent proxy tools | done |
+| M4 | Burp upstream mode | next |
 | M5 | LLM providers | planned |
 | M6 | Agents: orchestrator, recon, verifier | planned |
 | M7 | Hybrid CLI | planned |

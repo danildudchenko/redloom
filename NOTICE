@@ -13,10 +13,15 @@ Any file that later incorporates code from Strix
 Copyright 2025 OmniSecure Inc.) will keep its original notice, carry a
 "modified by Redloom" note, and be listed here.
 
+Runtime dependencies (installed from PyPI, not bundled or modified)
+------------------------------------------------------------------
+- mitmproxy, https://mitmproxy.org (MIT License,
+  Copyright (c) 2013, Aldo Cortesi).
+- pydantic (MIT License) and PyYAML (MIT License).
+Their transitive dependencies are listed in uv.lock.
+
 Design references (no code incorporated)
 ----------------------------------------
 - Strix, https://github.com/usestrix/strix (Apache License 2.0,
   Copyright 2025 OmniSecure Inc.). Redloom is not affiliated with or
   endorsed by the Strix project or OmniSecure Inc.
-- mitmproxy, https://mitmproxy.org (MIT License). Runtime dependency,
-  installed from PyPI; not vendored or modified.

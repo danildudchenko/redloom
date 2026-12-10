@@ -114,6 +114,7 @@ def test_provider_tls_is_passed_through_and_recorded_as_metadata_only(tmp_path: 
             assert resp.status == 200
             client_ctx = ssl.create_default_context(cafile=str(cert))  # trusts ONLY the provider
             await writer.start_tls(client_ctx, server_hostname="provider.test")
+            # synthetic prompt and key, not real values
             secret = b'{"prompt": "secret prompt", "api_key": "sk-ant-should-not-be-logged"}'
             writer.write(secret)
             await writer.drain()

@@ -15,7 +15,7 @@ from redloom.tools.untrusted import REDACTED, provider_secrets
 
 from proxy_harness import LOCAL, Origin, TcpListener, make_scope, redloom_proxy
 
-PROVIDER_KEY = "sk-ant-test-0123456789abcdef"
+PROVIDER_KEY = "sk-ant-test-0123456789abcdef"  # synthetic value, not a real key
 
 
 def run(coro):
@@ -244,6 +244,7 @@ def test_view_request_redacts_provider_key_but_not_target_auth(tmp_path: Path):
 
 
 def test_provider_secrets_from_env():
+    # synthetic values, not real keys
     env = {"ANTHROPIC_API_KEY": "sk-ant-xxxxxxxx", "OPENAI_API_KEY": "short", "OTHER": "x" * 20}
     assert provider_secrets(env) == ("sk-ant-xxxxxxxx",)
 
