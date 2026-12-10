@@ -50,9 +50,11 @@ def _build_parser() -> argparse.ArgumentParser:
     scope_sub = scope.add_subparsers(dest="scope_command", metavar="<scope-command>")
     validate = scope_sub.add_parser("validate", help="validate a scope file")
     validate.add_argument("scope_file", type=Path)
+    validate.add_argument("-v", "--verbose", action="store_true", help="show scope file warnings")
     check = scope_sub.add_parser("check", help="check whether a URL is in scope")
     check.add_argument("scope_file", type=Path)
     check.add_argument("url")
+    check.add_argument("-v", "--verbose", action="store_true", help="show scope file warnings")
     check.add_argument(
         "--resolved-ip",
         default=None,
@@ -70,6 +72,17 @@ def _build_parser() -> argparse.ArgumentParser:
     proxy.add_argument("--port", type=int, default=8081, help="listen port on 127.0.0.1")
     proxy.add_argument(
         "--upstream", default=None, metavar="HOST:PORT", help="chain into Burp, e.g. 127.0.0.1:8080"
+    )
+    proxy.add_argument(
+        "--provider-host",
+        action="append",
+        default=[],
+        metavar="HOST:PORT",
+        help="LLM provider endpoint to pass through without decryption (metadata-only log); "
+        "repeatable, e.g. api.anthropic.com:443",
+    )
+    proxy.add_argument(
+        "--api-port", type=int, default=0, help="control API port on 127.0.0.1 (default: random)"
     )
     proxy.add_argument(
         "--allow-untagged",
@@ -99,7 +112,7 @@ def _cmd_config(settings: Settings, as_json: bool) -> int:
     return EXIT_OK
 
 
-def _load_scope_or_report(path: Path) -> Scope | None:
+def _load_scope_or_report(path: Path, *, show_warnings: bool = True) -> Scope | None:
     try:
         scope = load_scope(path)
     except ScopeError as exc:
@@ -107,13 +120,24 @@ def _load_scope_or_report(path: Path) -> Scope | None:
         for problem in exc.problems:
             print(f"  - {problem}", file=sys.stderr)
         return None
-    for warning in scope.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
+    if show_warnings:
+        for warning in scope.warnings:
+            print(f"warning: {warning}", file=sys.stderr)
     return scope
 
 
-def _cmd_scope_validate(path: Path) -> int:
-    scope = _load_scope_or_report(path)
+def _startup_warnings(scope: Scope) -> None:
+    """Loud warnings for settings that weaken protection; printed when traffic can flow."""
+    if not scope.data.rules.dns.block_private_resolution:
+        print(
+            "WARNING: rules.dns.block_private_resolution is false: in-scope hostnames may "
+            "resolve to private, loopback or link-local addresses (no DNS rebinding guard).",
+            file=sys.stderr,
+        )
+
+
+def _cmd_scope_validate(path: Path, verbose: bool = False) -> int:
+    scope = _load_scope_or_report(path, show_warnings=verbose)
     if scope is None:
         return EXIT_SCOPE_INVALID
     eng = scope.data.engagement
@@ -135,8 +159,8 @@ def _cmd_scope_validate(path: Path) -> int:
     return EXIT_OK
 
 
-def _cmd_scope_check(path: Path, url: str, resolved_ip: str | None) -> int:
-    scope = _load_scope_or_report(path)
+def _cmd_scope_check(path: Path, url: str, resolved_ip: str | None, verbose: bool = False) -> int:
+    scope = _load_scope_or_report(path, show_warnings=verbose)
     if scope is None:
         return EXIT_SCOPE_INVALID
     if resolved_ip is None:
@@ -153,6 +177,7 @@ def _cmd_run(scope_path: Path) -> int:
     if scope is None:
         print("redloom: refusing to run without a valid scope file", file=sys.stderr)
         return EXIT_SCOPE_INVALID
+    _startup_warnings(scope)
     print(f"scope OK: {scope.data.engagement.name}")
     print("redloom: the agent engine is not implemented yet (roadmap M6)", file=sys.stderr)
     return EXIT_NOT_IMPLEMENTED
@@ -170,6 +195,13 @@ def _cmd_proxy(settings: Settings, args: argparse.Namespace) -> int:
     if scope is None:
         print("redloom: refusing to start the proxy without a valid scope file", file=sys.stderr)
         return EXIT_SCOPE_INVALID
+    _startup_warnings(scope)
+    providers = []
+    for item in args.provider_host:
+        if (parsed := _parse_upstream(item)) is None:
+            print(f"redloom: --provider-host must be HOST:PORT, got {item!r}", file=sys.stderr)
+            return EXIT_USAGE
+        providers.append(parsed)
     upstream = None
     if args.upstream is not None and (upstream := _parse_upstream(args.upstream)) is None:
         print(f"redloom: --upstream must be HOST:PORT, got {args.upstream!r}", file=sys.stderr)
@@ -182,6 +214,7 @@ def _cmd_proxy(settings: Settings, args: argparse.Namespace) -> int:
     import asyncio
 
     from redloom.proxy.addon import RedloomAddon
+    from redloom.proxy.control import ControlApi
     from redloom.proxy.runner import ProxySettings, start_proxy
 
     run_dir = settings.runs_dir / run_id
@@ -189,19 +222,29 @@ def _cmd_proxy(settings: Settings, args: argparse.Namespace) -> int:
 
     async def serve() -> None:
         addon = RedloomAddon(
-            scope, run_dir, run_id=run_id, allow_untagged=args.allow_untagged, upstream=upstream
+            scope,
+            run_dir,
+            run_id=run_id,
+            allow_untagged=args.allow_untagged,
+            upstream=upstream,
+            provider_hosts=providers,
         )
         proxy = await start_proxy(addon, proxy_settings)
+        api = await ControlApi(addon, port=args.api_port).start()
         host, port = proxy.address
         print(f"proxy listening on http://{host}:{port}  (scope: {scope.data.engagement.name})")
         print(f"  run dir:   {run_dir}  (flows.db; stop traffic with: redloom kill {run_id})")
         print(f"  CA cert:   {proxy_settings.confdir.expanduser() / 'mitmproxy-ca-cert.pem'}")
         if upstream:
             print(f"  upstream:  http://{upstream[0]}:{upstream[1]} (scope is enforced first)")
+        for host, port in providers:
+            print(f"  provider:  {host}:{port} (TLS passthrough, metadata only)")
+        print(f"  control:   http://127.0.0.1:{api.port}  (token in {run_dir / 'api.token'})")
         sys.stdout.flush()
         try:
             await proxy.task
         finally:
+            await api.stop()
             addon.store.close()
 
     try:
@@ -245,9 +288,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_config(settings, args.json)
     if args.command == "scope":
         if args.scope_command == "validate":
-            return _cmd_scope_validate(args.scope_file)
+            return _cmd_scope_validate(args.scope_file, args.verbose)
         if args.scope_command == "check":
-            return _cmd_scope_check(args.scope_file, args.url, args.resolved_ip)
+            return _cmd_scope_check(args.scope_file, args.url, args.resolved_ip, args.verbose)
         parser.parse_args(["scope", "--help"])
         return EXIT_USAGE  # pragma: no cover - argparse exits
     if args.command == "run":

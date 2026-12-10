@@ -7,11 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from proxy_harness import make_scope
 from redloom.proxy.approvals import ApprovalGate
 from redloom.proxy.governor import BudgetExhausted, Governor
 from redloom.proxy.policy import approval_hit, forbidden_hit
 from redloom.scope import parse_url
+
+from proxy_harness import make_scope
 
 
 @pytest.fixture

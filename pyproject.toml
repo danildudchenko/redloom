@@ -55,8 +55,12 @@ src = ["src", "tests"]
 select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF"]
 ignore = []
 
+[tool.ruff.lint.isort]
+known-first-party = ["redloom"]
+known-local-folder = ["conftest", "proxy_harness"]
+
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "S105", "S106", "RUF001", "RUF003"]  # asserts, synthetic secrets, intentional lookalike chars
+"tests/**" = ["S101", "S104", "S105", "S106", "S603", "S607", "RUF001", "RUF003"]  # asserts, bind/subprocess probes, synthetic secrets, lookalike chars
 
 [tool.ruff.format]
 # Docs contain illustrative pseudo-code; only format real Python sources.

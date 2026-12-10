@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from redloom.killswitch import write_kill_file
+
 from proxy_harness import (
     AGENT,
     LOCAL,
@@ -24,7 +26,6 @@ from proxy_harness import (
     proxy_request,
     redloom_proxy,
 )
-from redloom.killswitch import write_kill_file
 
 
 def run(coro):

@@ -4,8 +4,9 @@ from datetime import date
 
 import pytest
 
-from conftest import TODAY, scope_dict, write_scope
 from redloom.scope import ScopeError, load_scope
+
+from conftest import TODAY, scope_dict, write_scope
 
 
 def problems_for(tmp_path, data, **kwargs):

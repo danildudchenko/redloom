@@ -27,11 +27,11 @@ import logging
 import re
 import socket
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from mitmproxy import http, tcp
+from mitmproxy import http, tcp, tls
 from mitmproxy.proxy import server_hooks
 
 from redloom.killswitch import KillSwitch
@@ -49,6 +49,7 @@ TAG_PREFIX = "x-redloom-"
 TAG_AGENT = "X-Redloom-Agent"
 TAG_TASK = "X-Redloom-Task"
 TAG_RUN = "X-Redloom-Run"
+TAG_REF = "X-Redloom-Ref"  # opaque id a tool uses to find its own row in flows.db
 BLOCK_HEADER = "X-Redloom-Blocked"
 _TAG_VALUE = re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")
 
@@ -93,6 +94,7 @@ class RedloomAddon:
         allow_untagged: bool = False,
         upstream: tuple[str, int] | None = None,
         resolver: Resolver = system_resolver,
+        provider_hosts: Iterable[tuple[str, int]] = (),
     ) -> None:
         self.scope = scope
         self.run_dir = Path(run_dir)
@@ -101,6 +103,14 @@ class RedloomAddon:
         self.allow_untagged = allow_untagged
         self.upstream = upstream
         self.resolver = resolver
+        # LLM provider endpoints (Docker mode): TLS passthrough, metadata-only records.
+        self.provider_hosts = frozenset((h.lower(), int(p)) for h, p in provider_hosts)
+        for host, port in self.provider_hosts:
+            if any(
+                scope.matcher.check_connection(scheme, host, port).allowed
+                for scheme in DEFAULT_PORTS
+            ):
+                raise ValueError(f"provider host {host}:{port} must not be in the target scope")
         self.kill = KillSwitch(self.run_dir)
         rules = scope.data.rules
         self.gate = ApprovalGate(rules.approval.timeout_seconds)
@@ -136,6 +146,7 @@ class RedloomAddon:
     def _block(
         self, flow: http.HTTPFlow, exc: Blocked, *, agent: str | None, task: str | None, kind="http"
     ) -> None:
+        ref = flow.metadata.get("redloom_ref")
         flow.response = http.Response.make(
             exc.status,
             f"Blocked by Redloom ({exc.category}): {exc.reason}\n",
@@ -145,6 +156,7 @@ class RedloomAddon:
             run_id=self.run_id,
             agent=agent,
             task=task,
+            ref=ref,
             kind=kind,
             method=flow.request.method,
             url=flow.request.url,
@@ -168,9 +180,12 @@ class RedloomAddon:
     def _take_tags(self, flow: http.HTTPFlow) -> tuple[str, str | None]:
         headers = flow.request.headers
         agent, task, run = headers.get(TAG_AGENT), headers.get(TAG_TASK), headers.get(TAG_RUN)
+        ref = headers.get(TAG_REF)
+        if ref is not None and _TAG_VALUE.match(ref):
+            flow.metadata["redloom_ref"] = ref
         for name in {k for k in headers if k.lower().startswith(TAG_PREFIX)}:
             del headers[name]  # removes every value of this header, any case
-        for label, value in (("agent", agent), ("task", task), ("run", run)):
+        for label, value in (("agent", agent), ("task", task), ("run", run), ("ref", ref)):
             if value is not None and not _TAG_VALUE.match(value):
                 raise Blocked(400, "bad-tag", f"invalid {label} tag")
         if run is not None and run != self.run_id:
@@ -245,6 +260,7 @@ class RedloomAddon:
             run_id=self.run_id,
             agent=agent,
             task=task,
+            ref=flow.metadata.get("redloom_ref"),
             kind="http",
             method=flow.request.method,
             url=flow.request.url,
@@ -277,7 +293,8 @@ class RedloomAddon:
         ident = self.scope.data.identification
         if ident.user_agent_suffix:
             ua = flow.request.headers.get("User-Agent", "")
-            flow.request.headers["User-Agent"] = f"{ua} {ident.user_agent_suffix}".strip()
+            if not ua.endswith(ident.user_agent_suffix):  # replays already carry it
+                flow.request.headers["User-Agent"] = f"{ua} {ident.user_agent_suffix}".strip()
         if ident.header:
             flow.request.headers[ident.header.name] = ident.header.value
 
@@ -289,6 +306,13 @@ class RedloomAddon:
     def _duration(self, flow: http.HTTPFlow) -> float | None:
         started = flow.metadata.get("redloom_started")
         return None if started is None else (time.monotonic() - started) * 1000
+
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        """A target must not be able to forge Redloom headers (e.g. a fake block)."""
+        if flow.response is not None and flow.metadata.get("redloom_id") is not None:
+            headers = flow.response.headers
+            for name in {k for k in headers if k.lower().startswith(TAG_PREFIX)}:
+                del headers[name]
 
     def response(self, flow: http.HTTPFlow) -> None:
         row = flow.metadata.get("redloom_id")
@@ -316,16 +340,25 @@ class RedloomAddon:
 
     def http_connect(self, flow: http.HTTPFlow) -> None:
         """CONNECT host:port. Refuse before any tunnel or server socket exists."""
+        ref = flow.request.headers.get(TAG_REF)
+        if ref is not None and _TAG_VALUE.match(ref):
+            flow.metadata["redloom_ref"] = ref
+        agent = flow.request.headers.get(TAG_AGENT)
+        agent = agent if agent is not None and _TAG_VALUE.match(agent) else None
         try:
             self._check_kill()
             host, port = flow.request.host, flow.request.port
+            if (host.lower(), port) in self.provider_hosts:
+                # Metadata only: never headers, bodies, prompts or API keys.
+                self.store.insert(run_id=self.run_id, kind="provider", host=host, port=port)
+                return
             decisions = [
                 self.scope.matcher.check_connection(scheme, host, port) for scheme in DEFAULT_PORTS
             ]
             if not any(d.allowed for d in decisions):
                 raise Blocked(403, "out-of-scope", decisions[0].reason)
         except Blocked as exc:
-            self._block(flow, exc, agent=None, task=None, kind="connect")
+            self._block(flow, exc, agent=agent, task=None, kind="connect")
         except Exception:
             log.exception("CONNECT check failed; blocking")
             self._block(
@@ -360,6 +393,8 @@ class RedloomAddon:
         if server.address is None:
             return "no destination address"
         host, port = server.address
+        if (str(host).lower(), int(port)) in self.provider_hosts and server.via is None:
+            return None  # TLS passthrough to the configured LLM provider (ignore_hosts)
         if self.upstream is not None:
             # Upstream (Burp) mode: mitmproxy only ever connects to the upstream proxy itself.
             if (str(host), int(port)) == self.upstream and server.via is None:
@@ -387,6 +422,20 @@ class RedloomAddon:
                 server.address = (ip, port)  # pin: connect to exactly the address we checked
                 return None
         return first_reason
+
+    def tls_clienthello(self, data: tls.ClientHelloData) -> None:
+        """Pass TLS to a configured LLM provider through without decrypting it.
+
+        Decided on the *destination* of the tunnel only (already checked in ``http_connect``),
+        never on the client's SNI: mitmproxy's own ``ignore_hosts`` also matches SNI and Host
+        headers, which would let a client tunnel to an in-scope target uninspected by sending a
+        provider's SNI. Redloom therefore leaves ``ignore_hosts`` empty.
+        """
+        address = data.context.server.address
+        if address is None:
+            return
+        if (str(address[0]).lower(), int(address[1])) in self.provider_hosts:
+            data.ignore_connection = True
 
     def tcp_start(self, flow: tcp.TCPFlow) -> None:
         """Raw TCP inside a tunnel is not something agents need; refuse it."""

@@ -18,6 +18,8 @@ from mitmproxy.options import Options
 from mitmproxy.test import tflow
 from mitmproxy.tools.dump import DumpMaster
 
+from redloom.proxy.runner import ProxySettings, safe_options
+
 from proxy_harness import (
     AGENT,
     LOCAL,
@@ -28,7 +30,6 @@ from proxy_harness import (
     proxy_request,
     redloom_proxy,
 )
-from redloom.proxy.runner import ProxySettings, safe_options
 
 
 class _Probe:
@@ -224,5 +225,33 @@ def test_redloom_upstream_mode_checks_scope_before_burp(tmp_path: Path):
             blocked = await proxy_request(proxy.address, "GET", "http://evil.test/x", AGENT)
             assert blocked.status == 403
             assert len(burp.seen) == 1
+
+    run(scenario())
+
+
+def test_ignore_hosts_also_matches_client_sni(tmp_path: Path):
+    """Why Redloom does not use ignore_hosts for LLM provider passthrough: mitmproxy matches the
+    pattern against the client's TLS SNI too, so a tunnel to any host that *claims* the provider's
+    name is passed through uninspected."""
+    import ssl
+
+    from proxy_harness import self_signed_context, start_tls_echo
+
+    async def scenario():
+        ctx, cert = self_signed_context(tmp_path, "provider.test")
+        other, received = await start_tls_echo(ctx)
+        port = other.sockets[0].getsockname()[1]
+        async with plain_mitmproxy(tmp_path, ignore_hosts=[r"^provider\.test:"]) as (proxy, _):
+            resp, reader, writer = await proxy_connect(proxy, f"{LOCAL}:{port}")
+            assert resp.status == 200
+            await writer.start_tls(
+                ssl.create_default_context(cafile=str(cert)), server_hostname="provider.test"
+            )  # succeeds: the real server's cert, i.e. NOT intercepted
+            writer.write(b"x")
+            await writer.drain()
+            assert await asyncio.wait_for(reader.read(10), 5) == b"x"
+            writer.close()
+            assert received == [b"x"]
+        other.close()
 
     run(scenario())

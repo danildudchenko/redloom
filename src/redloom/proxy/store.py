@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS flows (
     run_id           TEXT,
     agent            TEXT,
     task             TEXT,
-    kind             TEXT NOT NULL,          -- http | connect | server_connect | tcp | websocket
+    ref              TEXT,                   -- X-Redloom-Ref from the tool that sent it
+    kind             TEXT NOT NULL,          -- http | connect | server_connect | tcp | provider
     method           TEXT,
     url              TEXT,
     host             TEXT,
@@ -34,13 +35,16 @@ CREATE TABLE IF NOT EXISTS flows (
     block_reason     TEXT,
     request_headers  TEXT,                   -- JSON list of [name, value]
     request_body     BLOB,
+    request_size     INTEGER,                -- original size, even when the stored body is cut
     response_headers TEXT,
     response_body    BLOB,
+    response_size    INTEGER,
     truncated        INTEGER NOT NULL DEFAULT 0,
     duration_ms      REAL,
     error            TEXT
 );
 CREATE INDEX IF NOT EXISTS flows_blocked ON flows(blocked);
+CREATE INDEX IF NOT EXISTS flows_ref ON flows(ref);
 CREATE TABLE IF NOT EXISTS events (
     id     INTEGER PRIMARY KEY AUTOINCREMENT,
     ts     REAL NOT NULL,
@@ -56,6 +60,7 @@ COLUMNS = frozenset(
         "run_id",
         "agent",
         "task",
+        "ref",
         "kind",
         "method",
         "url",
@@ -67,8 +72,10 @@ COLUMNS = frozenset(
         "block_reason",
         "request_headers",
         "request_body",
+        "request_size",
         "response_headers",
         "response_body",
+        "response_size",
         "truncated",
         "duration_ms",
         "error",
@@ -95,10 +102,16 @@ def _cap(body: bytes | None) -> tuple[bytes | None, bool]:
 
 
 class FlowStore:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, readonly: bool = False) -> None:
+        """The proxy opens the store read-write; agent tools open it ``readonly``."""
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.readonly = readonly
         self._lock = threading.Lock()
+        if readonly:
+            uri = f"{self.path.resolve().as_uri()}?mode=ro"
+            self._db = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
@@ -111,6 +124,8 @@ class FlowStore:
         fields.setdefault("ts", time.time())
         for key in ("request_body", "response_body"):
             if key in fields:
+                if fields[key] is not None:
+                    fields.setdefault(key.replace("body", "size"), len(fields[key]))
                 fields[key], truncated = _cap(fields[key])
                 if truncated:
                     fields["truncated"] = 1
@@ -129,6 +144,8 @@ class FlowStore:
 
     def update(self, flow_id: int, **fields: Any) -> None:
         if "response_body" in fields:
+            if fields["response_body"] is not None:
+                fields.setdefault("response_size", len(fields["response_body"]))
             fields["response_body"], truncated = _cap(fields["response_body"])
             if truncated:
                 fields["truncated"] = 1
@@ -158,6 +175,33 @@ class FlowStore:
             )
             names = [c[0] for c in cur.description]
             return [dict(zip(names, row, strict=True)) for row in cur.fetchall()]
+
+    def get(self, flow_id: int) -> dict[str, Any] | None:
+        found = self.rows("id = ?", (flow_id,))
+        return found[0] if found else None
+
+    def page(
+        self, where: str, params: tuple[Any, ...], *, limit: int, offset: int
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Total match count plus one page of rows (newest first)."""
+        with self._lock:
+            total = self._db.execute(
+                f"SELECT COUNT(*) FROM flows WHERE {where}",  # noqa: S608 - internal callers
+                params,
+            ).fetchone()[0]
+            cur = self._db.execute(
+                f"SELECT * FROM flows WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?",  # noqa: S608
+                (*params, limit, offset),
+            )
+            names = [c[0] for c in cur.description]
+            return int(total), [dict(zip(names, row, strict=True)) for row in cur.fetchall()]
+
+    def counts(self) -> dict[str, int]:
+        with self._lock:
+            total, blocked = self._db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(blocked), 0) FROM flows"
+            ).fetchone()
+        return {"total": int(total), "blocked": int(blocked)}
 
     def events(self, kind: str | None = None) -> list[dict[str, Any]]:
         with self._lock:

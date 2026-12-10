@@ -58,8 +58,9 @@ def test_proxy_refuses_without_valid_scope(tmp_path, capsys):
 
 
 def test_proxy_rejects_bad_upstream(tmp_path, capsys):
-    from conftest import scope_dict, write_scope
     from redloom.cli import EXIT_USAGE, main
+
+    from conftest import scope_dict, write_scope
 
     path = write_scope(tmp_path, scope_dict())
     assert main(["proxy", "--scope", str(path), "--upstream", "burp"]) == EXIT_USAGE

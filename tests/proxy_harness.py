@@ -12,10 +12,11 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from conftest import scope_dict, write_scope
 from redloom.proxy.addon import RedloomAddon
 from redloom.proxy.runner import ProxySettings, RunningProxy, start_proxy
 from redloom.scope import Scope, load_scope
+
+from conftest import scope_dict, write_scope
 
 TODAY = date(2026, 12, 9)
 LOCAL = "127.0.0.1"
@@ -202,3 +203,58 @@ async def redloom_proxy(
     finally:
         await proxy.stop()
         addon.store.close()
+
+
+def self_signed_context(tmp_path: Path, hostname: str):
+    """(server_ssl_context, cert_path) for a throwaway self-signed cert for ``hostname``."""
+    import datetime
+    import ssl
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hostname)])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(hostname)]), critical=False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path = tmp_path / f"{hostname}.pem"
+    key_path = tmp_path / f"{hostname}.key"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ctx.load_cert_chain(cert_path, key_path)
+    return ctx, cert_path
+
+
+async def start_tls_echo(ssl_ctx) -> tuple[asyncio.Server, list[bytes]]:
+    received: list[bytes] = []
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(ConnectionError, OSError):
+            while data := await reader.read(4096):
+                received.append(data)
+                writer.write(data)
+                await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(serve, LOCAL, 0, ssl=ssl_ctx)
+    return server, received

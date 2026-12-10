@@ -2,8 +2,9 @@
 
 import pytest
 
-from conftest import TODAY, scope_dict, write_scope
 from redloom.scope import load_scope
+
+from conftest import TODAY, scope_dict, write_scope
 
 ALLOWED, BLOCKED = True, False
 
