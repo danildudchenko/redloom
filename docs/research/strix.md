@@ -148,9 +148,10 @@ Coordination model: a **dynamic tree**. The root decomposes the work and spawns 
 | Graded budget warnings plus sub-agent reserve | `core/hooks.py` | Keep the pattern: turn, token and USD budgets per agent and per run. |
 | Approval gate with categories and timeout→block | `core/action_approvals.py` | Keep the categories and timeout→block. The first gate is **deterministic** (method, rate, scope, path rules); an LLM judge may only add "ask" on top, never remove it. |
 | Effort-tiered models | `STRIX_EFFORT_LLMS` | Keep (config maps roles to models). |
-| Output capping / spill to workspace | `ContextSettings`, `output_store.py` | Keep. |
+| Output capping / spill to workspace | `ContextSettings`, `output_store.py` | Kept and extended (M3.5): one choke point caps, spills to the run directory with owner-only permissions, and nonce-frames every result. |
 | CA in system store and NSS db | `Dockerfile`, `docker-entrypoint.sh` | Same technique for the mitmproxy CA. |
 | Dependency cooldown | `[tool.uv] exclude-newer` | Keep, plus pinned lockfile. |
+| Per-bug-class knowledge loaded by specialised agents | `skills/vulnerabilities/*.md`, `load_skill` | **Playbooks** (M6): one markdown file per bug class with frontmatter (`invoke_when`), testing method only (no payload collections), loaded on demand by the worker for that bug class; only names are listed in the system prompt. Written from scratch. |
 
 Things Redloom will **not** copy: prompt-only scope, "not a ceiling" scope wording, runtime package installs, passwordless sudo in the sandbox, default-on telemetry, the Caido dependency, Strix naming and branding.
 

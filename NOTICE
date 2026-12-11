@@ -25,3 +25,7 @@ Design references (no code incorporated)
 - Strix, https://github.com/usestrix/strix (Apache License 2.0,
   Copyright 2025 OmniSecure Inc.). Redloom is not affiliated with or
   endorsed by the Strix project or OmniSecure Inc.
+- ARTEX, https://github.com/BaaRai/ARTEX (GNU AGPL-3.0). Design ideas
+  only, taken from a read-only review of the public source; it was not
+  cloned, downloaded or run, and no code, prompts or text are
+  incorporated. Redloom is not affiliated with the ARTEX project.

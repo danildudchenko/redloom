@@ -2,7 +2,7 @@
 
 **Self-hosted, multi-agent assistant for authorized web application and API penetration testing.**
 
-> **Status: pre-alpha.** Redloom does not test targets yet. The safety foundation is built and tested: the scope file gate, the strict URL scope matcher, the kill switch, the scope-enforcing interception proxy with its local control API, and the agent proxy tools. The LLM layer, agents and UI come next. See [Roadmap](#roadmap).
+> **Status: pre-alpha.** Redloom does not test targets yet. The safety foundation is built and tested: the scope file gate, the strict URL scope matcher, the kill switch, the scope-enforcing interception proxy with its local control API, the agent proxy tools, and the M3.5 foundations (secret hygiene, one framed output path for all tool results, discovered vs approved hosts, and evidence-bound findings with an offline verifier). The LLM layer, agents and UI come next. See [Roadmap](#roadmap).
 
 ## The idea
 
@@ -47,7 +47,7 @@ flowchart LR
 **3. Proxy as the choke point (built, M3).** All agent traffic goes through mitmproxy with a Redloom addon. The addon handles each request in this order:
 
 1. strip agent tags
-2. kill switch
+2. kill switch, and refuse anything carrying your LLM API key
 3. scope check
 4. forbidden rules
 5. approval hold
@@ -56,6 +56,10 @@ flowchart LR
 8. record to `flows.db`
 
 Blocked requests are logged and never sent. The proxy can also forward traffic on to your own Burp.
+
+Hosts the target mentions (redirects, links, scripts) are recorded as **discovered**, never allowed. Only you can add one to the scope, with a recorded reason, and the scope file's safety rules still apply.
+
+**Evidence (built, M3.5).** Bound response bodies are stored by SHA-256. A finding is `verified` only at proof level 3+ (data actually extracted) with every evidence quote found verbatim in a bound response; changed evidence drops it back to `candidate`. Findings export as a bundle that `redloom evidence verify` re-checks offline.
 
 **4. Agents (planned).** An orchestrator owns the task queue and a shared asset graph. Recon maps the app, and each hunter takes one bug class on one asset. The verifier starts from a fresh context with only the candidate and its evidence. Status moves `lead → candidate → verified → reported`, or to `rejected`.
 
@@ -87,6 +91,10 @@ uv run pytest
 | `redloom run --scope FILE` | Validates the scope and refuses to start without a valid one. The engine is not built yet, so a valid scope currently ends with "not implemented". |
 | `redloom proxy --scope FILE [--port 8081] [--upstream HOST:PORT] [--provider-host HOST:PORT] [--allow-untagged]` | Runs the scope-enforcing proxy on its own (no agents yet), plus a local control API (status, approve/deny held requests, kill) on 127.0.0.1 with a per-run token. Requests need an `X-Redloom-Agent` header unless `--allow-untagged`. Everything is recorded in `runs/<id>/flows.db`. |
 | `redloom kill RUN_ID` / `--run-dir DIR` | Writes the kill file; the proxy refuses all traffic from then on (503). |
+| `redloom scope discovered RUN_ID` / `--run-dir DIR` | Lists hosts seen in the run's traffic that are not in the approved scope, and past promotions. |
+| `redloom scope promote RUN_ID HOST --reason TEXT [--by NAME]` | Adds a host (`host`, `host:port`, `*.domain`, IP or CIDR) to the run's approved scope, recorded with who, when and why. Refused if it breaks a scope-file safety rule. A running proxy applies it on the next request. |
+| `redloom findings list RUN_ID` / `export RUN_ID [--out DIR]` | Lists findings, or writes an evidence bundle (findings, evidence bodies, hashes). Export is refused if a verified finding no longer verifies. |
+| `redloom evidence verify BUNDLE` | Re-checks a bundle offline: file hashes, findings, fingerprints, and every quote of every verified finding. |
 | `redloom config [--json]` | Shows the effective configuration (defaults < `redloom.toml` < `REDLOOM_*` env vars). |
 
 Once the engine lands, the flow will be:
@@ -101,6 +109,7 @@ Once the engine lands, the flow will be:
 | M1 | Package skeleton, CLI, config, logging | done |
 | M2 | Scope loader, strict matcher, kill switch | done |
 | M3 | mitmproxy addon, control API, agent proxy tools | done |
+| M3.5 | Safety and evidence foundations: secret hygiene, output choke point, discovered vs approved scope, evidence and findings rules | in progress |
 | M4 | Burp upstream mode | next |
 | M5 | LLM providers | planned |
 | M6 | Agents: orchestrator, recon, verifier | planned |
