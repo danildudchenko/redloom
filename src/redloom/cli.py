@@ -103,6 +103,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="allow requests without X-Redloom-Agent (e.g. your browser); recorded as 'operator'",
     )
 
+    findings = sub.add_parser("findings", help="list or export a run's findings")
+    findings_sub = findings.add_subparsers(dest="findings_command", metavar="<findings-command>")
+    flist = findings_sub.add_parser("list", help="list findings with status and proof level")
+    _add_run_args(flist)
+    export = findings_sub.add_parser(
+        "export", help="write an evidence bundle (findings + evidence bodies + hashes)"
+    )
+    _add_run_args(export)
+    export.add_argument("--out", type=Path, default=None, help="bundle directory (must not exist)")
+
+    evidence = sub.add_parser("evidence", help="check evidence bundles offline")
+    evidence_sub = evidence.add_subparsers(dest="evidence_command", metavar="<evidence-command>")
+    everify = evidence_sub.add_parser("verify", help="re-check hashes and quotes of a bundle")
+    everify.add_argument("bundle", type=Path)
+
     kill = sub.add_parser("kill", help="trigger the kill switch of a run")
     target = kill.add_mutually_exclusive_group(required=True)
     target.add_argument("run_id", nargs="?", help="run id (directory name under runs_dir)")
@@ -310,6 +325,55 @@ def _cmd_scope_promote(settings: Settings, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_findings_list(settings: Settings, args: argparse.Namespace) -> int:
+    from redloom.evidence.findings import FindingsLedger
+
+    run_dir = _run_dir(settings, args.run_id, args.run_dir)
+    if run_dir is None:
+        return EXIT_USAGE
+    findings = FindingsLedger(run_dir).load()
+    if not findings:
+        print("no findings")
+    for f in findings:
+        print(f"{f.id}  {f.status:<9} level={int(f.proof_level)}  {f.bug_class}: {f.title}")
+        print(f"        {f.asset} {f.endpoint} param={f.parameter or '?'}  refs={len(f.refs)}")
+        if f.invalidated:
+            print(f"        invalidated: {f.invalidated}")
+    return EXIT_OK
+
+
+def _cmd_findings_export(settings: Settings, args: argparse.Namespace) -> int:
+    from redloom.evidence.bundle import ExportRefused, export_bundle
+    from redloom.hygiene import provider_secrets
+
+    run_dir = _run_dir(settings, args.run_id, args.run_dir)
+    if run_dir is None:
+        return EXIT_USAGE
+    try:
+        out = export_bundle(run_dir, args.out, secrets=provider_secrets())
+    except ExportRefused as exc:
+        print("EXPORT REFUSED", file=sys.stderr)
+        for problem in exc.problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return EXIT_REFUSED
+    print(f"bundle written: {out}")
+    print(f"  check it offline with: redloom evidence verify {out}")
+    return EXIT_OK
+
+
+def _cmd_evidence_verify(bundle: Path) -> int:
+    from redloom.evidence.bundle import verify_bundle
+
+    problems, count = verify_bundle(bundle)
+    if problems:
+        print(f"FAILED   {bundle}  ({count} findings)")
+        for problem in problems:
+            print(f"  - {problem}")
+        return EXIT_BLOCKED
+    print(f"OK       {bundle}  ({count} findings; hashes and quotes check out)")
+    return EXIT_OK
+
+
 def _cmd_run(scope_path: Path) -> int:
     scope = _load_scope_or_report(scope_path)
     if scope is None:
@@ -439,6 +503,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_run(args.scope)
     if args.command == "proxy":
         return _cmd_proxy(settings, args)
+    if args.command == "findings":
+        if args.findings_command == "list":
+            return _cmd_findings_list(settings, args)
+        if args.findings_command == "export":
+            return _cmd_findings_export(settings, args)
+        parser.parse_args(["findings", "--help"])
+    if args.command == "evidence":
+        if args.evidence_command == "verify":
+            return _cmd_evidence_verify(args.bundle)
+        parser.parse_args(["evidence", "--help"])
     if args.command == "kill":
         return _cmd_kill(settings, args.run_id, args.run_dir, args.reason)
 
