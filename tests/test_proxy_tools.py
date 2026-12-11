@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import re
 from pathlib import Path
 
 import pytest
 
 from redloom.proxy.store import FlowStore
+from redloom.tools.output import unwrap
 from redloom.tools.proxy_tools import TOOL_SPECS, ProxyTools, ToolError
 from redloom.tools.untrusted import REDACTED, provider_secrets
 
@@ -348,13 +350,16 @@ def test_registry_validates_calls(tmp_path: Path):
                 "sitemap",
                 "scope_rules",
             }
-            with pytest.raises(ToolError, match="unknown tool"):
-                await tools.call("run_shell", {})
-            with pytest.raises(ToolError, match="unknown arguments"):
-                await tools.call("sitemap", {"x": 1})
-            with pytest.raises(ToolError, match="missing arguments"):
-                await tools.call("view_request", {})
-            result = await tools.call("send_request", {"method": "GET", "url": f"{origin.base}/"})
+            # Errors come back framed (never raised past the choke point).
+            for name, args, why in (
+                ("run_shell", {}, "unknown tool"),
+                ("sitemap", {"x": 1}, "unknown arguments"),
+                ("view_request", {}, "missing arguments"),
+            ):
+                framed = await tools.call(name, args)
+                assert framed.is_error and why in unwrap(framed.text, framed.nonce)
+            framed = await tools.call("send_request", {"method": "GET", "url": f"{origin.base}/"})
+            result = json.loads(unwrap(framed.text, framed.nonce))
             assert result["status"] == 200
             assert re.search(r'flow="\d+"', result["response"])
 

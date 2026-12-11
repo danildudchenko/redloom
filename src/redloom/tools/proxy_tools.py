@@ -9,7 +9,10 @@ single enforcement point, so blocked attempts are recorded in flows.db like ever
 Every request carries the agent/task tags plus a random ``X-Redloom-Ref`` so the tool can find its
 own row in flows.db; the proxy strips all ``X-Redloom-*`` headers before anything is sent.
 
-Output: target-derived content is size-capped and wrapped as untrusted data (``untrusted.py``).
+Output: target-derived content is size-capped and wrapped as untrusted data (``untrusted.py``),
+and every result of ``call()`` (the agent entry point) then passes the single output choke point
+in ``output.py``: size cap with spill to the run directory, redaction, marker neutralisation and a
+per-result nonce frame.
 LLM provider API keys are redacted; target cookies and auth headers are not (the pentester needs
 them).
 """
@@ -29,6 +32,7 @@ from urllib.parse import urlsplit
 from redloom.proxy.addon import TAG_AGENT, TAG_REF, TAG_TASK
 from redloom.proxy.store import FlowStore
 from redloom.scope.loader import Scope
+from redloom.tools.output import FramedResult, frame_tool_output
 from redloom.tools.untrusted import cap_url, provider_secrets, redact, render_message
 
 MAX_RESPONSE_READ = 5 * 1024 * 1024
@@ -172,8 +176,10 @@ class ProxyTools:
         task: str | None = None,
         ca_file: Path | None = None,
         secrets: Iterable[str] | None = None,
+        run_dir: Path | None = None,
     ) -> None:
         self.scope = scope
+        self.run_dir = Path(run_dir) if run_dir is not None else Path(flows_db).parent
         self.store = FlowStore(flows_db, readonly=True)
         self.proxy = proxy_address
         self.agent = agent
@@ -489,7 +495,27 @@ class ProxyTools:
 
     # ------------------------------------------------------------- registry
 
-    async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    async def call(self, name: str, arguments: dict[str, Any]) -> FramedResult:
+        """The only entry point for agents. Every result, errors included, leaves through
+        ``frame_tool_output`` (cap, spill, redact, neutralise, nonce frame)."""
+        try:
+            result: Any = await self._dispatch(name, arguments)
+            is_error = False
+        except ToolError as exc:
+            result, is_error = {"error": str(exc)}, True
+        except Exception as exc:  # never let a raw exception text bypass the choke point
+            result, is_error = {"error": f"internal tool error: {type(exc).__name__}: {exc}"}, True
+        return frame_tool_output(
+            name if name in TOOL_SPECS else "unknown_tool",
+            result,
+            run_dir=self.run_dir,
+            secrets=self.secrets,
+            is_error=is_error,
+        )
+
+    async def _dispatch(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(arguments, dict):
+            raise ToolError("arguments must be an object")
         spec = TOOL_SPECS.get(name)
         if spec is None:
             raise ToolError(f"unknown tool {name!r}")
