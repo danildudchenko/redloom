@@ -2,6 +2,7 @@
 
   1. tag extraction  - read and strip X-Redloom-* headers (never forwarded)
   2. kill switch     - 503, nothing leaves once the switch is tripped
+     secret leak     - a request carrying an LLM provider key is refused (and redacted in flows.db)
   3. scope           - destination *and* Host header must be in scope (same matcher as the tools)
   4. forbidden rules - hard denies from the scope file
   5. approval gate   - flow.intercept() until the operator decides; timeout = blocked
@@ -34,6 +35,7 @@ from typing import Any
 from mitmproxy import http, tcp, tls
 from mitmproxy.proxy import server_hooks
 
+from redloom.hygiene import contains_secret, provider_secrets
 from redloom.killswitch import KillSwitch
 from redloom.proxy.approvals import ApprovalGate
 from redloom.proxy.governor import BudgetExhausted, Governor
@@ -95,11 +97,14 @@ class RedloomAddon:
         upstream: tuple[str, int] | None = None,
         resolver: Resolver = system_resolver,
         provider_hosts: Iterable[tuple[str, int]] = (),
+        secrets: Iterable[str] | None = None,
     ) -> None:
         self.scope = scope
         self.run_dir = Path(run_dir)
         self.run_id = run_id or self.run_dir.name
-        self.store = store or FlowStore(self.run_dir / "flows.db")
+        # LLM provider keys: never sent to the target, never written to flows.db.
+        self.secrets = tuple(secrets) if secrets is not None else provider_secrets()
+        self.store = store or FlowStore(self.run_dir / "flows.db", secrets=self.secrets)
         self.allow_untagged = allow_untagged
         self.upstream = upstream
         self.resolver = resolver
@@ -200,6 +205,14 @@ class RedloomAddon:
         if self.kill.is_triggered():
             raise Blocked(503, "kill-switch", "kill switch is active")
 
+    def _check_secret_leak(self, flow: http.HTTPFlow) -> None:
+        """An LLM provider key must never be sent to the target (prompt-injected exfiltration)."""
+        req = flow.request
+        parts: list[str | bytes | None] = [req.url, req.raw_content]
+        parts += [f"{k}: {v}" for k, v in req.headers.items(multi=True)]
+        if any(contains_secret(part, self.secrets) for part in parts):
+            raise Blocked(403, "secret-leak", "request contains an LLM provider key")
+
     def _check_scope(self, flow: http.HTTPFlow) -> Decision:
         req = flow.request
         dest = f"{req.scheme}://{_host_for_url(req.host)}:{req.port}{req.path}"
@@ -226,6 +239,7 @@ class RedloomAddon:
         try:
             agent, task = self._take_tags(flow)
             self._check_kill()
+            self._check_secret_leak(flow)
             decision = self._check_scope(flow)
             parsed = parse_url(decision.url)
             if hit := forbidden_hit(self.scope, flow.request.method, parsed):

@@ -14,6 +14,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from redloom.hygiene import redact, redact_bytes
+
 MAX_BODY_BYTES = 1_048_576  # stored per body; larger bodies are truncated and flagged
 
 SCHEMA = """
@@ -102,10 +104,15 @@ def _cap(body: bytes | None) -> tuple[bytes | None, bool]:
 
 
 class FlowStore:
-    def __init__(self, path: Path, *, readonly: bool = False) -> None:
-        """The proxy opens the store read-write; agent tools open it ``readonly``."""
+    def __init__(self, path: Path, *, readonly: bool = False, secrets: Iterable[str] = ()) -> None:
+        """The proxy opens the store read-write; agent tools open it ``readonly``.
+
+        ``secrets`` (LLM provider keys) are replaced by a marker in everything written, so a key
+        that leaks into target traffic never lands in flows.db.
+        """
         self.path = Path(path)
         self.readonly = readonly
+        self.secrets = tuple(s for s in secrets if s)
         self._lock = threading.Lock()
         if readonly:
             uri = f"{self.path.resolve().as_uri()}?mode=ro"
@@ -120,6 +127,15 @@ class FlowStore:
         with self._lock:
             self._db.close()
 
+    def _scrub(self, fields: dict[str, Any]) -> None:
+        if not self.secrets:
+            return
+        for key, value in fields.items():
+            if isinstance(value, bytes):
+                fields[key] = redact_bytes(value, self.secrets)
+            elif isinstance(value, str):
+                fields[key] = redact(value, self.secrets)
+
     def insert(self, **fields: Any) -> int:
         fields.setdefault("ts", time.time())
         for key in ("request_body", "response_body"):
@@ -133,6 +149,7 @@ class FlowStore:
             if key in fields:
                 fields[key] = _headers_json(fields[key])
         _check_columns(fields)
+        self._scrub(fields)
         names = ", ".join(fields)
         marks = ", ".join("?" for _ in fields)
         with self._lock:
@@ -152,6 +169,7 @@ class FlowStore:
         if "response_headers" in fields:
             fields["response_headers"] = _headers_json(fields["response_headers"])
         _check_columns(fields)
+        self._scrub(fields)
         assignments = ", ".join(f"{name} = ?" for name in fields)
         with self._lock:
             self._db.execute(
@@ -160,10 +178,11 @@ class FlowStore:
             )
 
     def event(self, kind: str, **detail: Any) -> None:
+        text = redact(json.dumps(detail, default=str), self.secrets)
         with self._lock:
             self._db.execute(
                 "INSERT INTO events (ts, kind, detail) VALUES (?, ?, ?)",
-                (time.time(), kind, json.dumps(detail, default=str)),
+                (time.time(), kind, text),
             )
 
     def rows(self, where: str = "1=1", params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:

@@ -21,18 +21,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import getpass
 import hmac
 import ipaddress
 import json
 import os
 import re
 import secrets
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
+from redloom.hygiene import restrict_to_user
 from redloom.killswitch import write_kill_file
 from redloom.proxy.addon import RedloomAddon
 
@@ -49,22 +47,6 @@ class ControlApiError(Exception):
     pass
 
 
-def _restrict_to_user(path: Path) -> None:
-    """Make ``path`` readable and writable by the current user only."""
-    if sys.platform != "win32":
-        os.chmod(path, 0o600)
-        return
-    # Windows: drop inherited ACEs and grant only the current user.
-    user = os.environ.get("USERNAME") or getpass.getuser()
-    domain = os.environ.get("USERDOMAIN")
-    principal = f"{domain}\\{user}" if domain else user
-    subprocess.run(  # noqa: S603 - fixed program, no shell
-        ["icacls", str(path), "/inheritance:r", "/grant:r", f"{principal}:(R,W)"],  # noqa: S607
-        check=True,
-        capture_output=True,
-    )
-
-
 def write_token(run_dir: Path) -> str:
     run_dir.mkdir(parents=True, exist_ok=True)
     token = secrets.token_urlsafe(32)
@@ -73,7 +55,7 @@ def write_token(run_dir: Path) -> str:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="ascii") as handle:
         handle.write(token)
-    _restrict_to_user(path)
+    restrict_to_user(path)
     return token
 
 

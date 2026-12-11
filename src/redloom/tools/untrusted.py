@@ -10,34 +10,19 @@ markers are written *outside* the block, so they are Redloom's words, not the ta
 
 from __future__ import annotations
 
-import os
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
+
+from redloom.hygiene import REDACTED, provider_secrets, redact
+
+__all__ = ["REDACTED", "provider_secrets", "redact"]
 
 MAX_BODY_CHARS = 8000
 MAX_HEADER_COUNT = 50
 MAX_HEADER_VALUE_CHARS = 512
 MAX_URL_CHARS = 300
 
-# Environment variables that may hold an LLM provider key. Their values are redacted from any
-# tool output (they should never be in target traffic, but if one leaks there, the model must not
-# see it echoed back).
-PROVIDER_KEY_ENV_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "REDLOOM_LLM_API_KEY")
-REDACTED = "[REDACTED:llm-provider-key]"
-
 _DELIM = re.compile(r"<(/?)(target_data)", re.IGNORECASE)
-
-
-def provider_secrets(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    env = os.environ if env is None else env
-    return tuple(v for name in PROVIDER_KEY_ENV_VARS if len(v := env.get(name, "")) >= 8)
-
-
-def redact(text: str, secrets: Iterable[str]) -> str:
-    for secret in secrets:
-        if secret:
-            text = text.replace(secret, REDACTED)
-    return text
 
 
 def truncate(text: str, limit: int) -> tuple[str, int]:

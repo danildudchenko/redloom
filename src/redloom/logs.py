@@ -68,6 +68,10 @@ class TextFormatter(logging.Formatter):
 
 def setup_logging(level: str = "INFO", fmt: str = "text", stream: IO[str] | None = None) -> None:
     """Configure the ``redloom`` logger. Safe to call more than once."""
+    from redloom.hygiene import provider_secrets
+
+    for value in provider_secrets():  # provider keys never reach log output
+        register_secret(value)
     logger = logging.getLogger("redloom")
     for handler in list(logger.handlers):
         logger.removeHandler(handler)
