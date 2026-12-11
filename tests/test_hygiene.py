@@ -54,6 +54,16 @@ def test_provider_secrets_finds_configured_keys():
     found = provider_secrets(ENV)
     assert KEY in found and "sk-test-openai-000000" in found and "sk-test-redloom-0000" in found
     assert "runs" not in found and "identity-secret-value" not in found
+    assert provider_secrets({"REDLOOM_LLM_FALLBACK_KEY": "sk-test-fallback-00"}) == (
+        "sk-test-fallback-00",
+    )
+
+
+def test_target_identity_credentials_are_not_provider_keys_but_stay_out_of_children():
+    """Identity tokens must reach the target (not blocked as a leak) but never a child process."""
+    env = {**ENV, "REDLOOM_ID_ALICE_AUTH": "alice-session-value-123"}  # synthetic
+    assert "alice-session-value-123" not in provider_secrets(env)
+    assert "REDLOOM_ID_ALICE_AUTH" not in child_env(base=env)
 
 
 def test_run_child_does_not_inherit_secrets(monkeypatch):

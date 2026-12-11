@@ -60,13 +60,17 @@ def is_secret_name(name: str) -> bool:
 
 
 def provider_secrets(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
-    """Values of configured provider keys (and ``REDLOOM_*`` secret-looking variables)."""
+    """Values of configured LLM provider keys (the names above and ``REDLOOM_LLM_*`` keys).
+
+    Target identity credentials (e.g. ``REDLOOM_ID_ALICE_AUTH``) are deliberately *not* included:
+    they must reach the target. They are still never passed to child processes (``child_env``).
+    """
     env = os.environ if env is None else env
     found = []
     for name, value in env.items():
         upper = name.upper()
         relevant = upper in PROVIDER_KEY_ENV_VARS or (
-            upper.startswith("REDLOOM_") and _SECRET_NAME.search(upper[len("REDLOOM_") :])
+            upper.startswith("REDLOOM_LLM_") and _SECRET_NAME.search(upper[len("REDLOOM_LLM_") :])
         )
         if relevant and len(value) >= MIN_SECRET_LEN:
             found.append(value)

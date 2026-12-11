@@ -6,7 +6,7 @@ Status: research notes for Redloom's design. **Ideas only.** No ARTEX code, prom
 
 Two kinds of input:
 
-1. **A read-only source review by the Redloom owner** (December 2026) of the public repository [github.com/BaaRai/ARTEX](https://github.com/BaaRai/ARTEX) and of the engine it is built on (called Norma). The owner read the source in the browser. **Nothing was cloned, downloaded, built or run**: no release, binary, Docker image or fork. The design description and the audit summary below come from that review.
+1. **A read-only source review by the Redloom owner** (December 2026) of the public repository [github.com/BaaRai/ARTEX](https://github.com/BaaRai/ARTEX) and of the engine it is built on (called Norma). **Nothing was cloned, downloaded, built or run**: no release, binary, Docker image or fork. The design description and the audit summary below come from that review.
 2. **Three published secondary sources** (CSA, ReversingLabs, BleepingComputer, listed below). They cover the take-down, abuse and a trojanized fork.
 
 Rules that follow from this, for this repository:
