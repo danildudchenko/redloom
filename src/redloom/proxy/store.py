@@ -53,6 +53,28 @@ CREATE TABLE IF NOT EXISTS events (
     kind   TEXT NOT NULL,                    -- approval | backoff | budget | kill | ...
     detail TEXT NOT NULL                     -- JSON
 );
+-- Hosts seen in traffic (redirects, links, scripts, blocked requests). Coverage only: being
+-- listed here never makes a host reachable.
+CREATE TABLE IF NOT EXISTS discovered_hosts (
+    host       TEXT PRIMARY KEY,
+    first_seen REAL NOT NULL,
+    last_seen  REAL NOT NULL,
+    source     TEXT NOT NULL,                -- location | body | blocked-request | connect
+    flow_id    INTEGER,
+    seen       INTEGER NOT NULL DEFAULT 1
+);
+-- Operator decisions that add a host to the approved scope (who, when, why).
+CREATE TABLE IF NOT EXISTS scope_promotions (
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts     REAL NOT NULL,
+    host   TEXT NOT NULL,
+    by     TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_info (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -121,6 +143,7 @@ class FlowStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA busy_timeout=5000")  # the CLI writes promotions concurrently
         self._db.executescript(SCHEMA)
 
     def close(self) -> None:
@@ -221,6 +244,56 @@ class FlowStore:
                 "SELECT COUNT(*), COALESCE(SUM(blocked), 0) FROM flows"
             ).fetchone()
         return {"total": int(total), "blocked": int(blocked)}
+
+    # ------------------------------------------------------------- discovered / promoted
+
+    def add_discovered(self, hosts: Iterable[str], source: str, flow_id: int | None) -> None:
+        now = time.time()
+        with self._lock:
+            for host in hosts:
+                self._db.execute(
+                    "INSERT INTO discovered_hosts (host, first_seen, last_seen, source, flow_id) "
+                    "VALUES (?, ?, ?, ?, ?) ON CONFLICT(host) DO UPDATE SET "
+                    "last_seen = excluded.last_seen, seen = seen + 1",
+                    (host, now, now, source, flow_id),
+                )
+
+    def discovered(self) -> list[dict[str, Any]]:
+        with self._lock:
+            cur = self._db.execute("SELECT * FROM discovered_hosts ORDER BY host")
+            names = [c[0] for c in cur.description]
+            return [dict(zip(names, row, strict=True)) for row in cur.fetchall()]
+
+    def add_promotion(self, host: str, by: str, reason: str) -> int:
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO scope_promotions (ts, host, by, reason) VALUES (?, ?, ?, ?)",
+                (time.time(), host, by, reason),
+            )
+            return int(cur.lastrowid or 0)
+
+    def promotions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            cur = self._db.execute("SELECT id, ts, host, by, reason FROM scope_promotions")
+            names = [c[0] for c in cur.description]
+            return [dict(zip(names, row, strict=True)) for row in cur.fetchall()]
+
+    def promotion_marker(self) -> int:
+        """Changes whenever a promotion is added (cheap check for the proxy, per request)."""
+        with self._lock:
+            row = self._db.execute("SELECT COALESCE(MAX(id), 0) FROM scope_promotions").fetchone()
+        return int(row[0])
+
+    def set_info(self, **values: str) -> None:
+        with self._lock:
+            for key, value in values.items():
+                self._db.execute(
+                    "INSERT OR REPLACE INTO run_info (key, value) VALUES (?, ?)", (key, value)
+                )
+
+    def info(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._db.execute("SELECT key, value FROM run_info").fetchall())
 
     def events(self, kind: str | None = None) -> list[dict[str, Any]]:
         with self._lock:

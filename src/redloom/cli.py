@@ -24,6 +24,7 @@ EXIT_USAGE = 2
 EXIT_CONFIG = 3
 EXIT_SCOPE_INVALID = 4
 EXIT_NOT_IMPLEMENTED = 5
+EXIT_REFUSED = 6  # a safety rule refused the action (e.g. a scope promotion)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -61,6 +62,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="also check as if the host resolved to this IP (no DNS lookup is made)",
     )
 
+    disc = scope_sub.add_parser(
+        "discovered", help="list hosts seen in a run's traffic that are not in the approved scope"
+    )
+    _add_run_args(disc)
+    promote = scope_sub.add_parser(
+        "promote", help="operator action: add a discovered host to a run's approved scope"
+    )
+    _add_run_args(promote)
+    promote.add_argument("host", help="host, host:port, *.domain, IP or CIDR")
+    promote.add_argument("--reason", required=True, help="why this host is in scope (recorded)")
+    promote.add_argument("--by", default=None, help="who approves it (default: OS user name)")
+
     run = sub.add_parser("run", help="start a run against the target in the scope file")
     run.add_argument("--scope", type=Path, required=True, help="scope file (required)")
 
@@ -96,6 +109,24 @@ def _build_parser() -> argparse.ArgumentParser:
     target.add_argument("--run-dir", type=Path, help="path to the run directory")
     kill.add_argument("--reason", default="operator kill from CLI")
     return parser
+
+
+def _add_run_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("run_id", nargs="?", help="run id (directory name under runs_dir)")
+    parser.add_argument("--run-dir", type=Path, help="path to the run directory instead")
+
+
+def _run_dir(settings: Settings, run_id: str | None, run_dir: Path | None) -> Path | None:
+    """Resolve and check a run directory; prints the problem and returns None if unusable."""
+    if run_dir is None:
+        if not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
+            print(f"redloom: give a valid run id or --run-dir (got {run_id!r})", file=sys.stderr)
+            return None
+        run_dir = settings.runs_dir / run_id
+    if not run_dir.is_dir():
+        print(f"redloom: run directory not found: {run_dir}", file=sys.stderr)
+        return None
+    return run_dir
 
 
 def _cmd_config(settings: Settings, as_json: bool) -> int:
@@ -170,6 +201,113 @@ def _cmd_scope_check(path: Path, url: str, resolved_ip: str | None, verbose: boo
     print(f"{decision.verdict}  {decision.url}")
     print(f"  {'rule' if decision.allowed else 'reason'}: {decision.reason}")
     return EXIT_OK if decision.allowed else EXIT_BLOCKED
+
+
+def _open_flows(run_dir: Path):
+    from redloom.proxy.store import FlowStore
+
+    path = run_dir / "flows.db"
+    if not path.is_file():
+        print(f"redloom: no flows.db in {run_dir} (start the proxy first)", file=sys.stderr)
+        return None
+    return FlowStore(path)
+
+
+def _run_scope(store) -> tuple[Scope | None, str | None]:
+    """The run's scope file plus promotions, or (None, problem)."""
+    from redloom.proxy.addon import file_sha256
+    from redloom.scope.promotion import Promotion, scope_with_promotions
+
+    info = store.info()
+    path = info.get("scope_path")
+    if not path:
+        return None, "this run has no recorded scope file"
+    try:
+        scope = load_scope(path)
+    except ScopeError as exc:
+        return None, f"scope file {path} is no longer valid: {'; '.join(exc.problems)}"
+    if file_sha256(path) != info.get("scope_sha256"):
+        return None, (
+            f"scope file {path} changed since the proxy started; restart the proxy to use it"
+        )
+    promos = [Promotion(**row) for row in store.promotions()]
+    providers = [tuple(p) for p in json.loads(info.get("provider_hosts", "[]"))]
+    merged, _ = scope_with_promotions(scope, promos, never=providers)
+    return merged, None
+
+
+def _cmd_scope_discovered(settings: Settings, args: argparse.Namespace) -> int:
+    run_dir = _run_dir(settings, args.run_id, args.run_dir)
+    if run_dir is None or (store := _open_flows(run_dir)) is None:
+        return EXIT_USAGE
+    try:
+        scope, problem = _run_scope(store)
+        if problem:
+            print(f"warning: {problem}", file=sys.stderr)
+        rows = store.discovered()
+        promos = store.promotions()
+    finally:
+        store.close()
+    print(f"discovered hosts in {run_dir} (coverage only; never reachable unless promoted)")
+    if not rows:
+        print("  (none)")
+    for row in rows:
+        state = "discovered"
+        if scope is not None and any(
+            scope.matcher.check_connection(s, row["host"], p).allowed
+            for s, p in (("https", 443), ("http", 80))
+        ):
+            state = "promoted"
+        first = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["first_seen"]))
+        print(f"  {row['host']:<40} {state:<10} seen={row['seen']:<4} {row['source']:<22} {first}")
+    if promos:
+        print("promotions:")
+    for promo in promos:
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(promo["ts"]))
+        print(f"  #{promo['id']} {promo['host']}  by {promo['by']} at {when}: {promo['reason']}")
+    return EXIT_OK
+
+
+def _cmd_scope_promote(settings: Settings, args: argparse.Namespace) -> int:
+    import getpass
+
+    from redloom.scope.promotion import (
+        Promotion,
+        PromotionError,
+        check_reason,
+        compile_promotion,
+        scope_with_promotions,
+    )
+
+    run_dir = _run_dir(settings, args.run_id, args.run_dir)
+    if run_dir is None or (store := _open_flows(run_dir)) is None:
+        return EXIT_USAGE
+    try:
+        scope, problem = _run_scope(store)
+        if scope is None:
+            print(f"REFUSED  {args.host}: {problem}", file=sys.stderr)
+            return EXIT_REFUSED
+        try:
+            reason = check_reason(args.reason)
+            host = args.host.strip()
+            next_index = store.promotion_marker() + 1
+            compile_promotion(scope, host, next_index)
+            providers = [tuple(p) for p in json.loads(store.info().get("provider_hosts", "[]"))]
+            _, refused = scope_with_promotions(
+                scope, [Promotion(next_index, 0.0, host, "", reason)], never=providers
+            )
+            if refused:
+                raise PromotionError(refused[0][1])
+        except PromotionError as exc:
+            print(f"REFUSED  {args.host}: {exc}", file=sys.stderr)
+            return EXIT_REFUSED
+        by = (args.by or getpass.getuser()).strip() or "unknown"
+        promo_id = store.add_promotion(host, by, reason)
+    finally:
+        store.close()
+    print(f"PROMOTED {host}  (#{promo_id}, by {by}; reason: {reason})")
+    print("  a running proxy applies it to the next request; the scope file is unchanged")
+    return EXIT_OK
 
 
 def _cmd_run(scope_path: Path) -> int:
@@ -291,6 +429,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_scope_validate(args.scope_file, args.verbose)
         if args.scope_command == "check":
             return _cmd_scope_check(args.scope_file, args.url, args.resolved_ip, args.verbose)
+        if args.scope_command == "discovered":
+            return _cmd_scope_discovered(settings, args)
+        if args.scope_command == "promote":
+            return _cmd_scope_promote(settings, args)
         parser.parse_args(["scope", "--help"])
         return EXIT_USAGE  # pragma: no cover - argparse exits
     if args.command == "run":

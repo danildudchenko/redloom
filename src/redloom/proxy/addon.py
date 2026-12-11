@@ -23,7 +23,9 @@ Anything unexpected fails closed: an exception in a check blocks the request.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
+import json
 import logging
 import re
 import socket
@@ -40,9 +42,10 @@ from redloom.killswitch import KillSwitch
 from redloom.proxy.approvals import ApprovalGate
 from redloom.proxy.governor import BudgetExhausted, Governor
 from redloom.proxy.policy import approval_hit, forbidden_hit
-from redloom.proxy.store import FlowStore
+from redloom.proxy.store import MAX_BODY_BYTES, FlowStore
 from redloom.scope.loader import Scope
 from redloom.scope.matcher import Decision
+from redloom.scope.promotion import Promotion, normalise_discovered, scope_with_promotions
 from redloom.scope.urls import DEFAULT_PORTS, parse_url
 
 log = logging.getLogger("redloom.proxy")
@@ -56,6 +59,23 @@ BLOCK_HEADER = "X-Redloom-Blocked"
 _TAG_VALUE = re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")
 
 Resolver = Callable[[str, int], Awaitable[list[str]]]
+
+MAX_DISCOVERED_PER_FLOW = 200
+DISCOVERY_HEADERS = frozenset({"location", "content-location", "refresh", "link"})
+TEXT_TYPES = ("text/", "javascript", "json", "xml", "html", "css")
+_URL_HOST = re.compile(
+    r"(?:\b(?:https?|wss?):)?//(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.)+"
+    r"[A-Za-z][A-Za-z0-9-]{0,62})"
+)
+
+
+def hosts_in_text(text: str) -> list[str]:
+    """Host names in absolute or scheme-relative URLs (regex only; nothing is resolved)."""
+    return [m[1] for m in _URL_HOST.finditer(text)]
+
+
+def file_sha256(path: Path | str) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 async def system_resolver(host: str, port: int) -> list[str]:
@@ -116,6 +136,16 @@ class RedloomAddon:
                 for scheme in DEFAULT_PORTS
             ):
                 raise ValueError(f"provider host {host}:{port} must not be in the target scope")
+        # Approved scope = scope file + operator promotions. Discovered hosts are never added here.
+        self.base_scope = scope
+        self._promo_marker = -1
+        self.store.set_info(
+            run_id=self.run_id,
+            scope_path=str(Path(scope.path).resolve()),
+            scope_sha256=file_sha256(scope.path),
+            provider_hosts=json.dumps(sorted(self.provider_hosts)),
+        )
+        self._refresh_scope()
         self.kill = KillSwitch(self.run_dir)
         rules = scope.data.rules
         self.gate = ApprovalGate(rules.approval.timeout_seconds)
@@ -146,6 +176,58 @@ class RedloomAddon:
         self.store.event("kill", info=info, denied_approvals=denied, killed=len(self._active))
         log.critical("kill switch: proxy is refusing all traffic", extra={"kill": info})
 
+    # ----------------------------------------------------------------- scope / discovery
+
+    def _refresh_scope(self) -> None:
+        """Pick up operator promotions written to flows.db since the last check."""
+        marker = self.store.promotion_marker()
+        if marker == self._promo_marker:
+            return
+        promos = [Promotion(**row) for row in self.store.promotions()]
+        scope, refused = scope_with_promotions(self.base_scope, promos, never=self.provider_hosts)
+        for promo, why in refused:
+            self.store.event("promotion-refused", id=promo.id, host=promo.host, reason=why)
+            log.warning("ignoring scope promotion %s (%s): %s", promo.id, promo.host, why)
+        self.scope = scope
+        self._promo_marker = marker
+
+    def _in_scope_host(self, host: str) -> bool:
+        return any(
+            self.scope.matcher.check_connection(scheme, host, port).allowed
+            for scheme, port in DEFAULT_PORTS.items()
+        )
+
+    def _discover(self, hosts: Iterable[str], source: str, flow_id: int | None) -> None:
+        """Record hosts outside the approved scope. Pure string parsing: no DNS, no requests."""
+        found = []
+        for raw in hosts:
+            host = normalise_discovered(raw)
+            if host and host not in found and not self._in_scope_host(host):
+                found.append(host)
+            if len(found) >= MAX_DISCOVERED_PER_FLOW:
+                break
+        if found:
+            self.store.add_discovered(found, source, flow_id)
+
+    def _discover_from_response(self, flow: http.HTTPFlow, row: int) -> None:
+        resp = flow.response
+        if resp is None:
+            return
+        header_text = " ".join(
+            v for k, v in resp.headers.items(multi=True) if k.lower() in DISCOVERY_HEADERS
+        )
+        self._discover(hosts_in_text(header_text), "header", row)
+        ctype = resp.headers.get("content-type", "").lower()
+        if ctype and not any(t in ctype for t in TEXT_TYPES):
+            return
+        if len(resp.raw_content or b"") > MAX_BODY_BYTES:
+            return
+        try:
+            text = resp.get_text(strict=False) or ""
+        except Exception:  # undecodable body: nothing to discover
+            return
+        self._discover(hosts_in_text(text), "body", row)
+
     # ----------------------------------------------------------------- helpers
 
     def _block(
@@ -174,6 +256,8 @@ class RedloomAddon:
             request_headers=flow.request.headers.items(multi=True),
             request_body=flow.request.raw_content,
         )
+        if exc.category == "out-of-scope":
+            self._discover([flow.request.host], f"blocked-{kind}", None)
         log.warning(
             "blocked %s %s: %s (%s)",
             flow.request.method,
@@ -237,6 +321,7 @@ class RedloomAddon:
         agent: str | None = None
         task: str | None = None
         try:
+            self._refresh_scope()
             agent, task = self._take_tags(flow)
             self._check_kill()
             self._check_secret_leak(flow)
@@ -343,6 +428,10 @@ class RedloomAddon:
             response_body=flow.response.raw_content,
             duration_ms=self._duration(flow),
         )
+        try:
+            self._discover_from_response(flow, row)
+        except Exception:  # discovery is best effort; it never affects traffic
+            log.exception("host discovery failed")
 
     def error(self, flow: http.HTTPFlow) -> None:
         row = flow.metadata.get("redloom_id")
@@ -360,6 +449,7 @@ class RedloomAddon:
         agent = flow.request.headers.get(TAG_AGENT)
         agent = agent if agent is not None and _TAG_VALUE.match(agent) else None
         try:
+            self._refresh_scope()
             self._check_kill()
             host, port = flow.request.host, flow.request.port
             if (host.lower(), port) in self.provider_hosts:
@@ -382,6 +472,7 @@ class RedloomAddon:
     async def server_connect(self, data: server_hooks.ServerConnectionHookData) -> None:
         server = data.server
         try:
+            self._refresh_scope()
             reason = await self._check_server(server)
         except Exception:
             log.exception("server connection check failed; blocking")

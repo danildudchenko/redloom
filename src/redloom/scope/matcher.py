@@ -52,10 +52,12 @@ class Rule:
     host: Host | None = None  # url/host/wildcard
     network: IPNetwork | None = None  # cidr
     path_prefix: str = "/"  # url entries only
+    origin: Literal["scope-file", "promoted"] = "scope-file"
 
     @property
     def label(self) -> str:
-        return f"{self.list_name}[{self.index}] {self.kind} {self.raw!r}"
+        where = "promoted" if self.origin == "promoted" else self.list_name
+        return f"{where}[{self.index}] {self.kind} {self.raw!r}"
 
     def _host_matches(self, host: Host) -> bool:
         if self.kind == "cidr":
