@@ -162,10 +162,23 @@ def check_reason(reason: str) -> str:
     return reason
 
 
-def normalise_discovered(host: str) -> str | None:
-    """Canonical host for the discovered list, or None if it is not a usable host name."""
+def normalise_discovered(text: str) -> str | None:
+    """Canonical ``host`` or ``host:port`` (non-default ports only) for the discovered list, or
+    None if it is not a usable host."""
     try:
+        host, ports = _split_port(text.strip())
         parsed = parse_host(host)
-    except UrlRejected:
+    except (PromotionError, UrlRejected):
         return None
-    return parsed.for_url
+    port = ports[0] if ports else None
+    return parsed.for_url + (f":{port}" if port and port not in (80, 443) else "")
+
+
+def discovered_in_scope(scope: Scope, entry: str) -> bool:
+    """Whether a discovered ``host`` / ``host:port`` is reachable under ``scope``."""
+    try:
+        host, ports = _split_port(entry)
+    except PromotionError:
+        return False
+    pairs = [(s, p) for s in DEFAULT_PORTS for p in (ports or [DEFAULT_PORTS[s]])]
+    return any(scope.matcher.check_connection(s, host, p).allowed for s, p in pairs)

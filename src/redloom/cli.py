@@ -252,6 +252,8 @@ def _run_scope(store) -> tuple[Scope | None, str | None]:
 
 
 def _cmd_scope_discovered(settings: Settings, args: argparse.Namespace) -> int:
+    from redloom.scope.promotion import discovered_in_scope
+
     run_dir = _run_dir(settings, args.run_id, args.run_dir)
     if run_dir is None or (store := _open_flows(run_dir)) is None:
         return EXIT_USAGE
@@ -268,10 +270,7 @@ def _cmd_scope_discovered(settings: Settings, args: argparse.Namespace) -> int:
         print("  (none)")
     for row in rows:
         state = "discovered"
-        if scope is not None and any(
-            scope.matcher.check_connection(s, row["host"], p).allowed
-            for s, p in (("https", 443), ("http", 80))
-        ):
+        if scope is not None and discovered_in_scope(scope, row["host"]):
             state = "promoted"
         first = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["first_seen"]))
         print(f"  {row['host']:<40} {state:<10} seen={row['seen']:<4} {row['source']:<22} {first}")

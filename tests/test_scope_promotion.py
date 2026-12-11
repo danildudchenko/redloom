@@ -17,6 +17,7 @@ from redloom.scope.promotion import (
     PromotionError,
     check_reason,
     compile_promotion,
+    discovered_in_scope,
     normalise_discovered,
     scope_with_promotions,
 )
@@ -102,11 +103,28 @@ def test_reason_is_required():
 def test_discovery_parsing_is_string_only():
     text = (
         '<a href="https://a.test/x">x</a> <script src="//cdn.b.test/y.js"></script> '
-        "ws = new WebSocket('wss://ws.c.test/s'); plain d.test is not a URL; http://[2001:db8::1]/"
+        "ws = new WebSocket('wss://ws.c.test/s'); plain d.test is not a URL; http://[2001:db8::1]/ "
+        "http://192.0.2.5:8080/x https://e.test:443/"
     )
-    assert hosts_in_text(text) == ["a.test", "cdn.b.test", "ws.c.test", "[2001:db8::1]"]
+    assert hosts_in_text(text) == [
+        "a.test",
+        "cdn.b.test",
+        "ws.c.test",
+        "[2001:db8::1]",
+        "192.0.2.5:8080",
+        "e.test:443",
+    ]
     assert normalise_discovered("CDN.B.Test") == "cdn.b.test"
+    assert normalise_discovered("e.test:443") == "e.test"
+    assert normalise_discovered("192.0.2.5:8080") == "192.0.2.5:8080"
     assert normalise_discovered("bad host") is None
+
+
+def test_discovered_entry_scope_state_respects_port(scope):
+    assert discovered_in_scope(scope, "allowed.test")
+    assert not discovered_in_scope(scope, "allowed.test:9999")
+    merged, _ = scope_with_promotions(scope, [promo("allowed.test:9999")])
+    assert discovered_in_scope(merged, "allowed.test:9999")
 
 
 # --------------------------------------------------------------------------- proxy
@@ -175,7 +193,7 @@ def test_cli_promotion_takes_effect_on_the_running_proxy(tmp_path: Path, capsys)
 
             code = main(["scope", "discovered", "--run-dir", str(run_dir)])
             out = capsys.readouterr().out
-            assert code == EXIT_OK and LOCAL in out and "discovered" in out
+            assert code == EXIT_OK and f"{target} " in out and "discovered" in out
 
             argv = ["scope", "promote", "--run-dir", str(run_dir), target]
             assert main([*argv, "--reason", "listed in SOW appendix B", "--by", "lead"]) == 0
@@ -190,6 +208,9 @@ def test_cli_promotion_takes_effect_on_the_running_proxy(tmp_path: Path, capsys)
                 "listed in SOW appendix B",
             )
             assert row["ts"] > 0
+            main(["scope", "discovered", "--run-dir", str(run_dir)])
+            line = next(x for x in capsys.readouterr().out.splitlines() if target in x)
+            assert "promoted" in line
 
             # The same host twice is refused: it is already in scope now.
             assert main([*argv, "--reason", "again"]) == EXIT_REFUSED

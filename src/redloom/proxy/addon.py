@@ -45,7 +45,12 @@ from redloom.proxy.policy import approval_hit, forbidden_hit
 from redloom.proxy.store import MAX_BODY_BYTES, FlowStore
 from redloom.scope.loader import Scope
 from redloom.scope.matcher import Decision
-from redloom.scope.promotion import Promotion, normalise_discovered, scope_with_promotions
+from redloom.scope.promotion import (
+    Promotion,
+    discovered_in_scope,
+    normalise_discovered,
+    scope_with_promotions,
+)
 from redloom.scope.urls import DEFAULT_PORTS, parse_url
 
 log = logging.getLogger("redloom.proxy")
@@ -64,14 +69,15 @@ MAX_DISCOVERED_PER_FLOW = 200
 DISCOVERY_HEADERS = frozenset({"location", "content-location", "refresh", "link"})
 TEXT_TYPES = ("text/", "javascript", "json", "xml", "html", "css")
 _URL_HOST = re.compile(
-    r"(?:\b(?:https?|wss?):)?//(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.)+"
-    r"[A-Za-z][A-Za-z0-9-]{0,62})"
+    r"(?:\b(?:https?|wss?):)?//(\[[0-9A-Fa-f:.]+\]|\d{1,3}(?:\.\d{1,3}){3}|"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.)+[A-Za-z][A-Za-z0-9-]{0,62})(?::(\d{1,5}))?(?![\w.-])"
 )
 
 
 def hosts_in_text(text: str) -> list[str]:
-    """Host names in absolute or scheme-relative URLs (regex only; nothing is resolved)."""
-    return [m[1] for m in _URL_HOST.finditer(text)]
+    """``host`` or ``host:port`` from absolute or scheme-relative URLs (regex only; nothing is
+    resolved)."""
+    return [m[1] + (f":{m[2]}" if m[2] else "") for m in _URL_HOST.finditer(text)]
 
 
 def file_sha256(path: Path | str) -> str:
@@ -191,11 +197,8 @@ class RedloomAddon:
         self.scope = scope
         self._promo_marker = marker
 
-    def _in_scope_host(self, host: str) -> bool:
-        return any(
-            self.scope.matcher.check_connection(scheme, host, port).allowed
-            for scheme, port in DEFAULT_PORTS.items()
-        )
+    def _in_scope_host(self, entry: str) -> bool:
+        return discovered_in_scope(self.scope, entry)
 
     def _discover(self, hosts: Iterable[str], source: str, flow_id: int | None) -> None:
         """Record hosts outside the approved scope. Pure string parsing: no DNS, no requests."""
@@ -257,7 +260,8 @@ class RedloomAddon:
             request_body=flow.request.raw_content,
         )
         if exc.category == "out-of-scope":
-            self._discover([flow.request.host], f"blocked-{kind}", None)
+            req = flow.request
+            self._discover([f"{_host_for_url(req.host)}:{req.port}"], f"blocked-{kind}", None)
         log.warning(
             "blocked %s %s: %s (%s)",
             flow.request.method,
